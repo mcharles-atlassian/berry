@@ -1,3 +1,4 @@
+import {installProfile}                                        from '@yarnpkg/core';
 import {Filename, NativePath, PortablePath, npath, ppath, xfs} from '@yarnpkg/fslib';
 import {spawn}                                                 from 'child_process';
 import crypto                                                  from 'crypto';
@@ -46,10 +47,10 @@ export function startDirCloner({perl = `/usr/bin/perl` as NativePath, syscall = 
 
   const clone: CloneDir = (src, dst) => failure !== null
     ? Promise.reject(failure)
-    : new Promise((resolve, reject) => {
+    : installProfile.time(`nm.clonefile`, () => new Promise((resolve, reject) => {
       pending.push({src, dst, resolve, reject});
       child.stdin.write(`${src}\0${dst}\0`);
-    });
+    }));
 
   return {clone, close: () => child.stdin.end()};
 }
@@ -59,12 +60,16 @@ export const getDirCloneSlot = (store: PortablePath, packageChecksum: string) =>
 
 // Installs racing to create a slot each write their own copy; the first rename wins and the others are discarded
 export async function ensureDirCloneSlot(slot: PortablePath, populate: (dir: PortablePath) => Promise<void>) {
-  if (await xfs.existsPromise(slot))
+  if (await xfs.existsPromise(slot)) {
+    installProfile.count(`nm.cloneSlot.reused`);
     return;
+  }
+
+  installProfile.count(`nm.cloneSlot.created`);
 
   const tmpSlot = `${slot}.${crypto.randomBytes(8).toString(`hex`)}.tmp` as PortablePath;
   try {
-    await populate(tmpSlot);
+    await installProfile.time(`nm.cloneSlot.populate`, () => populate(tmpSlot));
     await xfs.renamePromise(tmpSlot, slot).catch(() => {});
   } finally {
     await xfs.removePromise(tmpSlot);
