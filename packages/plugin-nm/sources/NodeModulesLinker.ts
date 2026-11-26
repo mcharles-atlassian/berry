@@ -1,4 +1,5 @@
 import {structUtils, Report, Manifest, miscUtils, formatUtils}              from '@yarnpkg/core';
+import {installProfile}                                                     from '@yarnpkg/core';
 import {Locator, Package, FinalizeInstallStatus, hashUtils}                 from '@yarnpkg/core';
 import {Linker, LinkOptions, MinimalLinkOptions, LinkType, WindowsLinkType} from '@yarnpkg/core';
 import {LocatorHash, Descriptor, DependencyMeta, Configuration}             from '@yarnpkg/core';
@@ -165,14 +166,16 @@ class NodeModulesInstaller implements Installer {
   async installPackage(pkg: Package, fetchResult: FetchResult) {
     const packageLocation = ppath.resolve(fetchResult.packageFs.getRealPath(), fetchResult.prefixPath);
 
-    const packageChecksum = await getPackageChecksum(pkg, fetchResult, this.opts.project);
+    const packageChecksum = await installProfile.time(`nm.installPackage.checksum`, () => getPackageChecksum(pkg, fetchResult, this.opts.project));
 
     let customPackageData = this.customData.store.get(pkg.locatorHash);
     if (typeof customPackageData === `undefined`) {
-      customPackageData = await extractCustomPackageData(pkg, fetchResult, {project: this.opts.project, packageChecksum});
+      customPackageData = await installProfile.time(`nm.installPackage.extractPackageData`, () => extractCustomPackageData(pkg, fetchResult, {project: this.opts.project, packageChecksum}));
       if (pkg.linkType === LinkType.HARD) {
         this.customData.store.set(pkg.locatorHash, customPackageData);
       }
+    } else {
+      installProfile.count(`nm.installPackage.packageDataReused`);
     }
 
     // We don't link the package at all if it's for an unsupported platform
@@ -250,8 +253,9 @@ class NodeModulesInstaller implements Installer {
       }),
     });
 
-    let preinstallState = await findInstallState(this.opts.project);
+    let preinstallState = await installProfile.span(`nm.findInstallState`, () => findInstallState(this.opts.project));
     const nmModeSetting = this.opts.project.configuration.get(`nmMode`);
+    installProfile.note(`nm.preinstallState`, preinstallState === null ? `missing` : preinstallState.nmMode);
 
     // Remove build state as well, to force rebuild of all the packages
     if (preinstallState === null || nmModeSetting !== preinstallState.nmMode) {
@@ -332,24 +336,25 @@ class NodeModulesInstaller implements Installer {
       },
     };
 
-    const {tree, errors, preserveSymlinksRequired} = buildNodeModulesTree(pnpApi, {pnpifyFs: false, validateExternalSoftLinks: true, hoistingLimitsByCwd, project: this.opts.project, selfReferencesByCwd});
+    const {tree, errors, preserveSymlinksRequired} = installProfile.spanSync(`nm.buildTree`, () => buildNodeModulesTree(pnpApi, {pnpifyFs: false, validateExternalSoftLinks: true, hoistingLimitsByCwd, project: this.opts.project, selfReferencesByCwd}));
     if (!tree) {
       for (const {messageName, text} of errors)
         this.opts.report.reportError(messageName, text);
 
       return undefined;
     }
-    const locatorMap = buildLocatorMap(tree);
+    const locatorMap = installProfile.spanSync(`nm.buildLocatorMap`, () => buildLocatorMap(tree));
 
-    const packageMap = buildPackageMap(tree, {
+    const packageMap = installProfile.spanSync(`nm.buildPackageMap`, () => buildPackageMap(tree, {
       basePath: ppath.join(this.opts.project.cwd, NODE_MODULES),
       pnp: this.opts.project.configuration.get(`nodePackageMapType`) === NodePackageMapType.STANDARD
         ? pnpApi
         : null,
-    });
+    }));
 
     const missingBinTargets: Array<PortablePath> = [];
 
+    const endPersist = installProfile.start(`nm.persist`);
     await persistNodeModules(preinstallState, locatorMap, packageMap, {
       baseFs: defaultFsLayer,
       project: this.opts.project,
@@ -367,9 +372,12 @@ class NodeModulesInstaller implements Installer {
       },
     });
 
-    this.customData.missingBinTargets = missingBinTargets;
-    this.customData.stateFileHash = await getStateFileHash(this.opts.project);
+    endPersist();
 
+    this.customData.missingBinTargets = missingBinTargets;
+    this.customData.stateFileHash = await installProfile.span(`nm.stateFileHash`, () => getStateFileHash(this.opts.project));
+
+    const endBuildRequests = installProfile.start(`nm.buildRequests`);
     const installStatuses: Array<FinalizeInstallStatus> = [];
 
     for (const [locatorKey, installRecord] of locatorMap.entries()) {
@@ -395,6 +403,8 @@ class NodeModulesInstaller implements Installer {
         buildRequest,
       });
     }
+
+    endBuildRequests();
 
     if (preserveSymlinksRequired)
       this.opts.report.reportWarning(MessageName.NM_PRESERVE_SYMLINKS_REQUIRED, `The application uses portals and that's why ${formatUtils.pretty(this.opts.project.configuration, `--preserve-symlinks`, formatUtils.Type.CODE)} Node option is required for launching it`);
@@ -666,7 +676,9 @@ async function findInstallState(project: Project, {unrollAliases = false}: {unro
   if (!stats)
     return null;
 
-  const locatorState = parseSyml(await xfs.readFilePromise(installStatePath, `utf8`));
+  const locatorStateSource = await installProfile.span(`nm.state.read`, () => xfs.readFilePromise(installStatePath, `utf8`));
+  const locatorState = installProfile.spanSync(`nm.state.parse`, () => parseSyml(locatorStateSource));
+  installProfile.note(`nm.state.bytes`, locatorStateSource.length);
 
   // If we have a higher serialized version than we can handle, ignore the state alltogether
   if (locatorState.__metadata.version > STATE_FILE_VERSION)
@@ -676,6 +688,7 @@ async function findInstallState(project: Project, {unrollAliases = false}: {unro
 
   const locatorMap: NodeModulesLocatorMap = new Map();
   const binSymlinks: BinSymlinkMap = new Map();
+  const endBuild = installProfile.start(`nm.state.build`);
 
   delete locatorState.__metadata;
 
@@ -719,7 +732,10 @@ async function findInstallState(project: Project, {unrollAliases = false}: {unro
     }
   }
 
-  return {locatorMap, binSymlinks, locationTree: buildLocationTree(locatorMap, {skipPrefix: project.cwd}), nmMode, mtimeMs: stats.mtimeMs};
+  const locationTree = buildLocationTree(locatorMap, {skipPrefix: project.cwd});
+  endBuild();
+
+  return {locatorMap, binSymlinks, locationTree, nmMode, mtimeMs: stats.mtimeMs};
 }
 
 const removeDir = async (dir: PortablePath, options: {contentsOnly: boolean, innerLoop?: boolean, isWorkspaceDir?: boolean}): Promise<any> => {
@@ -991,23 +1007,26 @@ async function writePackageFromArchive(materializer: Materializer, dstDir: Porta
   let batchSize = 0;
 
   const flush = async () => {
-    await materializer.write({dstDir: nativeDstDir, entries: batch});
+    const entries = batch;
     batch = [];
     batchSize = 0;
+
+    await installProfile.time(`nm.archive.write`, () => materializer.write({dstDir: nativeDstDir, entries}));
   };
 
   // Same traversal as `getEntriesRecursive` in `copyPromise`
   const visit = async (relativePath: PortablePath) => {
     const srcPath = ppath.join(srcDir, relativePath);
 
-    for (const entry of baseFs.readdirSync(srcPath, {withFileTypes: true})) {
+    for (const entry of installProfile.timeSync(`nm.archive.readdir`, () => baseFs.readdirSync(srcPath, {withFileTypes: true}))) {
       const relativeEntryPath = ppath.join(relativePath, entry.name);
       const srcEntryPath = ppath.join(srcPath, entry.name);
 
       if (entry.isFile()) {
         // Always a copy, since it's transferred to a worker: the buffer may be a view on a larger one, or one the
         // archive keeps in its cache (transferring would empty it)
-        const content = new Uint8Array(baseFs.readFileSync(srcEntryPath));
+        const content = installProfile.timeSync(`nm.archive.read`, () => new Uint8Array(baseFs.readFileSync(srcEntryPath)));
+        installProfile.count(`nm.archive.bytes`, content.byteLength);
         batch.push({relativePath: npath.fromPortablePath(relativeEntryPath), kind: `file`, mode: baseFs.lstatSync(srcEntryPath).mode, content});
 
         batchSize += content.byteLength;
@@ -1054,16 +1073,19 @@ const copyPromise = async (dstDir: PortablePath, srcDir: PortablePath, {baseFs, 
     });
 
     if (done) {
+      installProfile.count(`nm.copy.linkedFromStore`);
       return;
     }
   }
 
   // Other packages are read from their archive on the main thread, and written from the worker threads
   if (materializer !== null && nmMode.value !== NodeModulesMode.HARDLINKS_GLOBAL) {
-    await writePackageFromArchive(materializer, dstDir, srcDir, {baseFs});
+    installProfile.count(`nm.copy.writtenFromArchive`);
+    await installProfile.time(`nm.copy.fromArchive`, () => writePackageFromArchive(materializer, dstDir, srcDir, {baseFs}));
     return;
   }
 
+  installProfile.count(`nm.copy.mainThread`);
   await xfs.mkdirPromise(dstDir, {recursive: true});
 
   const getEntriesRecursive = async (relativePath: PortablePath = PortablePath.dot): Promise<Map<PortablePath, DirEntry>> => {
@@ -1154,6 +1176,8 @@ function syncPreinstallStateWithDisk(locationTree: LocationTree, binSymlinks: Bi
   let somethingMissing = false;
 
   const syncNodeWithDisk = (parentPath: PortablePath, entry: Filename, parentNode: LocationNode, refinedNode: LocationNode, parentDiskEntries: Set<Filename>) => {
+    installProfile.count(`nm.sync.nodes`);
+
     let doesExistOnDisk = true;
     const entryPath = ppath.join(parentPath, entry);
     let childDiskEntries = new Set<Filename>();
@@ -1342,7 +1366,7 @@ const areRealLocatorsEqual = (locatorKey1?: LocatorKey, locatorKey2?: LocatorKey
 export async function isNodeModulesUpToDate(project: Project): Promise<boolean> {
   const nmModeSetting = project.configuration.get(`nmMode`);
 
-  const preinstallState = await findInstallState(project);
+  const preinstallState = await installProfile.span(`nm.upToDate.findInstallState`, () => findInstallState(project));
   if (preinstallState === null || preinstallState.nmMode !== nmModeSetting)
     return false;
 
@@ -1352,25 +1376,33 @@ export async function isNodeModulesUpToDate(project: Project): Promise<boolean> 
   if (!Array.isArray(customData?.missingBinTargets) || typeof customData.stateFileHash !== `string`)
     return false;
 
-  if (await getStateFileHash(project) !== customData.stateFileHash)
+  if (await installProfile.span(`nm.upToDate.stateFileHash`, () => getStateFileHash(project)) !== customData.stateFileHash)
     return false;
 
   // Same check as the one an install does to find out what the user changed on disk. The install only puts back what
   // went missing (folders and files added since, such as caches, are left alone), so that's all that matters here
-  const {somethingMissing} = syncPreinstallStateWithDisk(preinstallState.locationTree, preinstallState.binSymlinks, preinstallState.mtimeMs, project);
+  const {somethingMissing} = installProfile.spanSync(`nm.upToDate.syncWithDisk`, () => syncPreinstallStateWithDisk(preinstallState.locationTree, preinstallState.binSymlinks, preinstallState.mtimeMs, project));
   if (somethingMissing)
     return false;
 
   // Binaries are only linked when their targets exist, so an install would remove the links of the targets that
   // disappeared, and add those of the ones that appeared since (e.g. workspace binaries built after the last install)
-  for (const symlinks of preinstallState.binSymlinks.values())
-    for (const target of symlinks.values())
-      if (!xfs.existsSync(ppath.resolve(target)))
+  const endBinTargets = installProfile.start(`nm.upToDate.binTargets`);
+  for (const symlinks of preinstallState.binSymlinks.values()) {
+    installProfile.count(`nm.upToDate.binTargets`, symlinks.size);
+    for (const target of symlinks.values()) {
+      if (!xfs.existsSync(ppath.resolve(target))) {
         return false;
+      }
+    }
+  }
 
+  installProfile.count(`nm.upToDate.missingBinTargets`, customData.missingBinTargets.length);
   for (const target of customData.missingBinTargets)
     if (xfs.existsSync(target))
       return false;
+
+  endBinTargets();
 
   return true;
 }
@@ -1445,9 +1477,9 @@ async function persistNodeModulesWith(materializer: Materializer | null, preinst
     binSymlinks: prevBinSymlinks,
     locatorLocations: prevLocatorLocations,
     installChangedByUser,
-  } = syncPreinstallStateWithDisk(preinstallState.locationTree, preinstallState.binSymlinks, preinstallState.mtimeMs, project);
+  } = installProfile.spanSync(`nm.persist.syncWithDisk`, () => syncPreinstallStateWithDisk(preinstallState.locationTree, preinstallState.binSymlinks, preinstallState.mtimeMs, project));
 
-  const locationTree = buildLocationTree(installState, {skipPrefix: project.cwd});
+  const locationTree = installProfile.spanSync(`nm.persist.buildLocationTree`, () => buildLocationTree(installState, {skipPrefix: project.cwd}));
 
   const addQueue: Array<Promise<void>> = [];
   const dirCloneSlots = new Map<PortablePath, PortablePath>();
@@ -1486,10 +1518,12 @@ async function persistNodeModulesWith(materializer: Materializer | null, preinst
       xfs.lstatSync(dir);
     } catch (error) {
       if (error.code === `ENOENT`) {
+        installProfile.count(`nm.remove.alreadyAbsent`);
         return;
       }
     }
 
+    installProfile.count(`nm.remove.requests`);
     await materializer.remove({dir: npath.fromPortablePath(dir), contentsOnly: options.contentsOnly, isWorkspaceDir: !!options.isWorkspaceDir});
   };
 
@@ -1497,6 +1531,7 @@ async function persistNodeModulesWith(materializer: Materializer | null, preinst
     const promise: Promise<any> = (async () => {
       try {
         if (linkType === LinkType.SOFT) {
+          installProfile.count(`nm.add.softLinks`);
           await xfs.mkdirPromise(ppath.dirname(dstDir), {recursive: true});
           await symlinkPromise(ppath.resolve(srcDir), dstDir, windowsLinkType);
         } else {
@@ -1507,7 +1542,10 @@ async function persistNodeModulesWith(materializer: Materializer | null, preinst
             dirCloneSlots.set(srcDir, slot);
           });
 
-          if (!cloned) {
+          if (cloned) {
+            installProfile.count(`nm.add.dirCloned`);
+          } else {
+            installProfile.count(`nm.add.copied`);
             await copyPromise(dstDir, srcDir, {baseFs, globalHardlinksStore, nmMode, windowsLinkType, packageChecksum, materializer});
           }
         }
@@ -1528,9 +1566,12 @@ async function persistNodeModulesWith(materializer: Materializer | null, preinst
     const promise: Promise<any> = (async () => {
       const {dirCloneSlot} = options;
       if (dirCloneSlot !== undefined && await tryDirClone(dstDir, cloner => cloneDirInto(cloner.clone, dirCloneSlot, dstDir))) {
+        installProfile.count(`nm.duplicates.dirCloned`);
         progress.tick();
         return;
       }
+
+      installProfile.count(`nm.duplicates.linkedFromFirstCopy`);
 
       const cloneDir = async (srcDir: PortablePath, dstDir: PortablePath, options: {nmMode: {value: NodeModulesMode}, innerLoop?: boolean}) => {
         try {
@@ -1609,6 +1650,7 @@ async function persistNodeModulesWith(materializer: Materializer | null, preinst
   };
 
   // Find locations that existed previously, but no longer exist
+  let endSpan = installProfile.start(`nm.persist.removeOutdated`);
   for (const [location, prevNode] of prevLocationTree) {
     const node = locationTree.get(location);
     for (const [segment, prevChildNode] of prevNode.children) {
@@ -1643,6 +1685,8 @@ async function persistNodeModulesWith(materializer: Materializer | null, preinst
   };
 
   // Find new locations that are being added/changed and need to be cleaned up first
+  endSpan();
+  endSpan = installProfile.start(`nm.persist.cleanNew`);
   for (const [location, node] of locationTree) {
     const prevNode = prevLocationTree.get(location);
     for (const [segment, childNode] of node.children) {
@@ -1653,6 +1697,9 @@ async function persistNodeModulesWith(materializer: Materializer | null, preinst
       await cleanNewDirs(ppath.join(location, segment), childNode, prevChildNode);
     }
   }
+
+  endSpan();
+  endSpan = installProfile.start(`nm.persist.plan`);
 
   const persistedLocations = new Map<PortablePath, PortablePath>();
 
@@ -1737,6 +1784,19 @@ async function persistNodeModulesWith(materializer: Materializer | null, preinst
     }
   }
 
+  endSpan();
+
+  if (installProfile.enabled) {
+    let locationCount = 0;
+    for (const {locations} of installState.values())
+      locationCount += locations.length;
+
+    installProfile.count(`nm.locators`, installState.size);
+    installProfile.count(`nm.locations`, locationCount);
+    installProfile.count(`nm.locations.toWrite`, addList.length);
+    installProfile.count(`nm.locations.unchanged`, locationCount - addList.length);
+  }
+
   const progress = Report.progressViaCounter(addList.length);
   const reportedProgress = report.reportProgress(progress);
   const nmModeSetting = project.configuration.get(`nmMode`);
@@ -1759,6 +1819,7 @@ async function persistNodeModulesWith(materializer: Materializer | null, preinst
         }
       }
     }
+    endSpan = installProfile.start(`nm.persist.addModules`);
     for (const entry of addList) {
       if (entry.linkType === LinkType.SOFT || !persistedLocations.has(entry.srcDir)) {
         persistedLocations.set(entry.srcDir, entry.dstDir);
@@ -1768,6 +1829,9 @@ async function persistNodeModulesWith(materializer: Materializer | null, preinst
 
     await Promise.all(addQueue);
     addQueue.length = 0;
+
+    endSpan();
+    endSpan = installProfile.start(`nm.persist.cloneDuplicates`);
 
     // Second pass: clone module duplicates
     for (const entry of addList) {
@@ -1779,16 +1843,31 @@ async function persistNodeModulesWith(materializer: Materializer | null, preinst
 
     await Promise.all(addQueue);
 
+    endSpan();
+    endSpan = installProfile.start(`nm.persist.packageMap`);
+
     await xfs.mkdirPromise(rootNmDirPath, {recursive: true});
     await xfs.changeFilePromise(ppath.join(rootNmDirPath, PACKAGE_MAP_FILE), JSON.stringify(packageMap, null, 2), {
       automaticNewlines: true,
     });
 
+    endSpan();
+    endSpan = installProfile.start(`nm.persist.bins.plan`);
+
     invalidateBinSymlinks(prevBinSymlinks, new Set(addList.map(l => l.dstDir)));
     const binSymlinks = await createBinSymlinkMap(installState, locationTree, project.cwd, {loadManifest, missingBinTargets});
+
+    endSpan();
+    endSpan = installProfile.start(`nm.persist.bins.write`);
+
     await persistBinSymlinks(prevBinSymlinks, binSymlinks, project.cwd, windowsLinkType, dirCloneSlots.size > 0 && nmMode.value === NodeModulesMode.HARDLINKS_LOCAL ? getPackageCopies(installState) : null);
 
+    endSpan();
+    endSpan = installProfile.start(`nm.persist.stateFile`);
+
     await writeInstallState(project, installState, binSymlinks, nmMode, {installChangedByUser});
+
+    endSpan();
 
     if (nmModeSetting == NodeModulesMode.HARDLINKS_GLOBAL && nmMode.value == NodeModulesMode.HARDLINKS_LOCAL) {
       report.reportWarningOnce(MessageName.NM_HARDLINKS_MODE_DOWNGRADED, `'nmMode' has been downgraded to 'hardlinks-local' due to global cache and install folder being on different devices`);
@@ -1829,6 +1908,7 @@ async function persistBinSymlinks(previousBinSymlinks: BinSymlinkMap, binSymlink
     for (const name of prevSymlinks.keys()) {
       if (!symlinks.has(name)) {
         // Remove outdated symlinks
+        installProfile.count(`nm.bins.removed`);
         await xfs.removePromise(ppath.join(binDir, name));
         if (process.platform === `win32`) {
           await xfs.removePromise(ppath.join(binDir, `${name}.cmd`));
@@ -1840,8 +1920,12 @@ async function persistBinSymlinks(previousBinSymlinks: BinSymlinkMap, binSymlink
       const prevTarget = prevSymlinks.get(name);
       const symlinkPath = ppath.join(binDir, name);
       // Skip unchanged .bin symlinks
-      if (prevTarget === target)
+      if (prevTarget === target) {
+        installProfile.count(`nm.bins.unchanged`);
         continue;
+      }
+
+      installProfile.count(`nm.bins.written`);
 
       if (process.platform === `win32`) {
         await cmdShim(npath.fromPortablePath(target), npath.fromPortablePath(symlinkPath), {createPwshFile: false});

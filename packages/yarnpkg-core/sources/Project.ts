@@ -34,6 +34,7 @@ import {YarnVersion}                                                    from './
 import {isFolderInside}                                                 from './folderUtils';
 import * as formatUtils                                                 from './formatUtils';
 import * as hashUtils                                                   from './hashUtils';
+import * as installProfile                                              from './installProfile';
 import * as miscUtils                                                   from './miscUtils';
 import * as nodeUtils                                                   from './nodeUtils';
 import * as scriptUtils                                                 from './scriptUtils';
@@ -367,8 +368,8 @@ export class Project {
 
     Configuration.telemetry?.reportProject(project.cwd);
 
-    await project.setupResolutions();
-    await project.setupWorkspaces();
+    await installProfile.span(`project.setupResolutions`, () => project.setupResolutions());
+    await installProfile.span(`project.setupWorkspaces`, () => project.setupWorkspaces());
 
     Configuration.telemetry?.reportWorkspaceCount(project.workspaces.length);
     Configuration.telemetry?.reportDependencyCount(project.workspaces.reduce((sum, workspace) => sum + workspace.manifest.dependencies.size + workspace.manifest.devDependencies.size, 0));
@@ -1334,6 +1335,8 @@ export class Project {
       buildLocations: Array<PortablePath>;
     }> = new Map();
 
+    let endSpan = installProfile.start(`link.fetchResults`);
+
     const fetchResultsPerPackage = new Map(await miscUtils.allSettledSafe([...this.accessibleLocators].map(async locatorHash => {
       const pkg = this.storedPackages.get(locatorHash);
       if (!pkg)
@@ -1348,6 +1351,10 @@ export class Project {
     const skippedBuildLogs: Array<[Locator, (report: Report) => void]> = [];
 
     // Step 1: Installing the packages on the disk
+
+    endSpan();
+    endSpan = installProfile.start(`link.installPackages`);
+    installProfile.count(`link.packages`, this.accessibleLocators.size);
 
     for (const locatorHash of this.accessibleLocators) {
       const pkg = this.storedPackages.get(locatorHash);
@@ -1444,6 +1451,9 @@ export class Project {
 
     // Step 2: Link packages together
 
+    endSpan();
+    endSpan = installProfile.start(`link.attachDependencies`);
+
     const externalDependents: Map<LocatorHash, Array<PortablePath>> = new Map();
 
     for (const locatorHash of this.accessibleLocators) {
@@ -1530,6 +1540,9 @@ export class Project {
 
     // Step 3: Inform our linkers that they should have all the info needed
 
+    endSpan();
+    endSpan = installProfile.start(`link.finalize`);
+
     const linkersCustomData = new Map();
 
     for (const [linker, installer] of installers) {
@@ -1558,10 +1571,15 @@ export class Project {
 
     await miscUtils.allSettledSafe(pendingPromises);
 
+    endSpan();
+
     // Step 4: Build the packages in multiple steps
 
     if (mode === InstallMode.SkipBuild)
       return;
+
+    endSpan = installProfile.start(`link.builds`);
+    installProfile.count(`link.builds.candidates`, packageBuildDirectives.size);
 
     for (const [, explain] of miscUtils.sortMap(skippedBuildLogs, ([locator]) => structUtils.stringifyLocator(locator)))
       explain(report);
@@ -1700,8 +1718,11 @@ export class Project {
         if (this.storedBuildState.get(pkg.locatorHash) === buildHash) {
           nextBState.set(pkg.locatorHash, buildHash);
           buildablePackages.delete(locatorHash);
+          installProfile.count(`link.builds.unchanged`);
           continue;
         }
+
+        installProfile.count(`link.builds.run`);
 
         // The install state is persisted after the builds finish (because it
         // contains the build state), but if we need to run builds then we
@@ -1830,6 +1851,8 @@ export class Project {
     this.storedBuildState = nextBState;
     this.areBuildsComplete = Array.from(packageBuildDirectives.keys()).every(locatorHash => nextBState.has(locatorHash));
     this.skippedBuilds = nextSkippedBuilds;
+
+    endSpan();
   }
 
   async installWithNewReport(reportOpts: {json?: boolean, quiet?: boolean, stdout: internal.Writable}, installOpts: Omit<InstallOptions, `report`>) {
@@ -1852,6 +1875,7 @@ export class Project {
     Configuration.telemetry?.reportInstall(nodeLinker);
 
     let hasPreErrors = false;
+    const endValidation = installProfile.start(`install.validateProject`);
     await opts.report.startTimerPromise(`Project validation`, {
       skipIfEmpty: true,
     }, async () => {
@@ -1871,27 +1895,32 @@ export class Project {
       });
     });
 
+    endValidation();
+
     if (hasPreErrors)
       return;
 
     // What this install starts from, compared to what the last one ended with (installs that persist the project
     // compute it again once they're done, so there's no need for it if there's nothing to compare it to)
     const upToDateHash = this.storedUpToDateKey !== null || opts.persistProject === false
-      ? await this.getUpToDateHash(opts)
+      ? await installProfile.span(`install.upToDate.hash`, () => this.getUpToDateHash(opts))
       : null;
 
     // The packages the lockfile lists (before the resolution step replaces them with what it resolves)
     const lockfileLocators = new Set(this.originalPackages.keys());
 
-    if (upToDateHash !== null && await this.isUpToDate(upToDateHash, opts)) {
+    if (upToDateHash !== null && await installProfile.span(`install.upToDate.check`, () => this.isUpToDate(upToDateHash, opts))) {
       opts.report.reportInfo(MessageName.UNNAMED, `Already up to date`);
+      installProfile.note(`install.skipped`, true);
 
       // The validation hooks look at the dependency tree, which the lockfile (unchanged since) resolves to
-      await this.restoreInstallState({restoreLinkersCustomData: false, restoreBuildState: false, restoreResolutions: true});
+      await installProfile.span(`install.upToDate.restoreState`, () => this.restoreInstallState({restoreLinkersCustomData: false, restoreBuildState: false, restoreResolutions: true}));
 
-      await this.completeInstall(opts);
+      await installProfile.span(`install.complete`, () => this.completeInstall(opts));
       return;
     }
+
+    installProfile.note(`install.skipped`, false);
 
     // Until this install fully succeeds, the next one can't skip anything
     this.storedUpToDateKey = null;
@@ -1920,7 +1949,7 @@ export class Project {
     }
 
     await opts.report.startTimerPromise(`Resolution step`, async () => {
-      await this.resolveEverything(opts);
+      await installProfile.span(`install.resolution`, () => this.resolveEverything(opts));
     });
 
     await opts.report.startTimerPromise(`Post-resolution validation`, {
@@ -1986,7 +2015,7 @@ export class Project {
             Configuration.telemetry?.reportPackageExtension(formatUtils.json(extension, formatUtils.Type.PACKAGE_EXTENSION));
 
     await opts.report.startTimerPromise(`Fetch step`, async () => {
-      await this.fetchEverything(opts);
+      await installProfile.span(`install.fetch`, () => this.fetchEverything(opts));
     });
 
     const immutablePatterns = opts.immutable
@@ -1998,8 +2027,9 @@ export class Project {
     }));
 
     if (typeof opts.persistProject === `undefined` || opts.persistProject)
-      await this.persist();
+      await installProfile.span(`install.persistProject`, () => this.persist());
 
+    const endLink = installProfile.start(`install.link`);
     await opts.report.startTimerPromise(`Link step`, async () => {
       if (opts.mode === InstallMode.UpdateLockfile) {
         opts.report.reportWarning(MessageName.UPDATE_LOCKFILE_ONLY_SKIP_LINK, `Skipped due to ${formatUtils.pretty(this.configuration, `mode=update-lockfile`, formatUtils.Type.CODE)}`);
@@ -2022,14 +2052,15 @@ export class Project {
       // rewritten the lockfile and the manifests, so what the next install will start from has to be computed again;
       // other installs (`yarn workspaces focus` and similar) only changed what they resolved, which isn't on disk
       const finalUpToDateHash = opts.persistProject !== false
-        ? await this.getUpToDateHash(opts)
+        ? await installProfile.span(`link.upToDateHash`, () => this.getUpToDateHash(opts))
         : this.isLockfileUpToDate(lockfileLocators) ? upToDateHash : null;
 
       this.storedUpToDateKey = finalUpToDateHash !== null ? this.makeUpToDateKey(finalUpToDateHash, opts) : null;
     });
+    endLink();
 
-    await this.persistInstallStateFile();
-    await this.completeInstall(opts);
+    await installProfile.span(`install.persistInstallState`, () => this.persistInstallStateFile());
+    await installProfile.span(`install.complete`, () => this.completeInstall(opts));
   }
 
   /**
@@ -2038,6 +2069,7 @@ export class Project {
    */
   private async completeInstall(opts: InstallOptions) {
     let hasPostErrors = false;
+    const endValidation = installProfile.start(`install.complete.validateAfterInstall`);
     await opts.report.startTimerPromise(`Post-install validation`, {
       skipIfEmpty: true,
     }, async () => {
@@ -2054,12 +2086,14 @@ export class Project {
       });
     });
 
+    endValidation();
+
     if (hasPostErrors)
       return;
 
-    await this.configuration.triggerHook(hooks => {
+    await installProfile.span(`install.complete.afterAllInstalled`, () => this.configuration.triggerHook(hooks => {
       return hooks.afterAllInstalled;
-    }, this, opts);
+    }, this, opts));
   }
 
   /**
@@ -2072,13 +2106,18 @@ export class Project {
     if (this.storedUpToDateKey === null || this.storedUpToDateKey.key !== upToDateHash)
       return false;
 
-    for (const archive of this.storedUpToDateKey.archives)
-      if (!xfs.existsSync(archive))
-        return false;
+    const archives = this.storedUpToDateKey.archives;
+    const areArchivesPresent = installProfile.spanSync(`upToDate.check.archives`, () => {
+      installProfile.count(`upToDate.archives`, archives.length);
+      return archives.every(archive => xfs.existsSync(archive));
+    });
 
-    const upToDate = await this.configuration.reduceHook(hooks => {
+    if (!areArchivesPresent)
+      return false;
+
+    const upToDate = await installProfile.span(`upToDate.check.linkers`, () => this.configuration.reduceHook(hooks => {
       return hooks.isInstallUpToDate;
-    }, null as boolean | null, this, opts);
+    }, null as boolean | null, this, opts));
 
     return upToDate === true;
   }
@@ -2131,6 +2170,7 @@ export class Project {
 
     // Yarn itself, its plugins and every module they loaded (by content, since checkouts don't preserve mtimes), Node,
     // and the system
+    let endSpan = installProfile.start(`upToDate.hash.modules`);
     try {
       update(YarnVersion ?? ``, process.version, JSON.stringify(nodeUtils.getArchitecture()));
       update(JSON.stringify([...this.configuration.plugins.keys()]));
@@ -2145,6 +2185,9 @@ export class Project {
     } catch {
       return null;
     }
+
+    endSpan();
+    endSpan = installProfile.start(`upToDate.hash.settings`);
 
     // What plugins already contribute to the hash that decides when packages must be built again
     await this.configuration.triggerHook(hooks => {
@@ -2168,16 +2211,25 @@ export class Project {
       return value;
     }));
 
+    endSpan();
+    endSpan = installProfile.start(`upToDate.hash.workspaces`);
+
     // The workspaces as the install sees them, which isn't always what's on disk (`yarn workspaces focus` and similar
     // commands strip the dependencies of the workspaces they don't install)
     for (const workspace of this.workspaces)
       update(workspace.relativeCwd, JSON.stringify(workspace.manifest.exportTo({})));
+
+    endSpan();
+    endSpan = installProfile.start(`upToDate.hash.lockfile`);
 
     try {
       update(await xfs.readFilePromise(ppath.join(this.cwd, Filename.lockfile)));
     } catch {
       return null;
     }
+
+    endSpan();
+    endSpan = installProfile.start(`upToDate.hash.keyParts`);
 
     // Packages from other protocols (patches, links, ...) can change without anything else changing, so the plugins
     // that handle them tell what they depend on
@@ -2203,6 +2255,9 @@ export class Project {
 
     for (const keyPart of [...keyParts].sort())
       update(keyPart);
+
+    installProfile.count(`upToDate.keyParts`, keyParts.size);
+    endSpan();
 
     return hash.digest(`hex`);
   }
@@ -2319,15 +2374,17 @@ export class Project {
       fields.push(...category);
 
     const installState = pick(this, fields) as InstallState;
-    const serializedState = v8.serialize(installState);
-    const newInstallStateChecksum = hashUtils.makeHash(serializedState);
+    const serializedState = installProfile.spanSync(`installState.serialize`, () => v8.serialize(installState));
+    const newInstallStateChecksum = installProfile.spanSync(`installState.hash`, () => hashUtils.makeHash(serializedState));
     if (this.installStateChecksum === newInstallStateChecksum)
       return;
 
     const installStatePath = this.configuration.get(`installStatePath`);
 
     await xfs.mkdirPromise(ppath.dirname(installStatePath), {recursive: true});
-    await xfs.writeFilePromise(installStatePath, await compress(serializedState) as Buffer);
+    const compressedState = await installProfile.span(`installState.compress`, () => compress(serializedState));
+    await installProfile.span(`installState.write`, () => xfs.writeFilePromise(installStatePath, compressedState as Buffer));
+    installProfile.note(`installState.written`, {serializedBytes: serializedState.byteLength, compressedBytes: compressedState.byteLength});
 
     this.installStateChecksum = newInstallStateChecksum;
   }
@@ -2337,9 +2394,11 @@ export class Project {
 
     let installState: InstallState;
     try {
-      const installStateBuffer = await decompress(await xfs.readFilePromise(installStatePath)) as Buffer;
-      installState = v8.deserialize(installStateBuffer);
-      this.installStateChecksum = hashUtils.makeHash(installStateBuffer);
+      const compressedState = await installProfile.span(`installState.read`, () => xfs.readFilePromise(installStatePath));
+      const installStateBuffer = await installProfile.span(`installState.decompress`, () => decompress(compressedState)) as Buffer;
+      installState = installProfile.spanSync(`installState.deserialize`, () => v8.deserialize(installStateBuffer));
+      this.installStateChecksum = installProfile.spanSync(`installState.hash`, () => hashUtils.makeHash(installStateBuffer));
+      installProfile.note(`installState.restored`, {serializedBytes: installStateBuffer.byteLength, compressedBytes: compressedState.byteLength});
     } catch {
       // If for whatever reason the install state can't be restored
       // carry on as if it doesn't exist.

@@ -3,6 +3,7 @@ import * as folderUtils from './folderUtils';
 import * as formatUtils from './formatUtils';
 import * as hashUtils   from './hashUtils';
 import * as httpUtils   from './httpUtils';
+import * as installProfile from './installProfile';
 import * as miscUtils   from './miscUtils';
 import * as nodeUtils   from './nodeUtils';
 import * as scriptUtils from './scriptUtils';
@@ -46,6 +47,7 @@ export type {PackageExtension}                                                  
 export {LinkType, PackageExtensionType, PackageExtensionStatus}                                                     from './types';
 export {hashUtils};
 export {httpUtils};
+export {installProfile};
 export {execUtils};
 export {folderUtils};
 export {formatUtils};
