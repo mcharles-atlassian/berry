@@ -1,6 +1,6 @@
-import fs            from 'fs';
-import path          from 'path';
-import {performance} from 'perf_hooks';
+import fs                                 from 'fs';
+import path                               from 'path';
+import {PerformanceObserver, performance} from 'perf_hooks';
 
 /**
  * Opt-in diagnostics for the install pipeline. Nothing here runs unless one
@@ -51,6 +51,34 @@ export function stopAfter(step: string) {
 }
 
 const noop = () => {};
+
+// Garbage collections (start, duration, kind), to tell how much of each span went into them
+const collections: Array<{start: number, duration: number, kind: number}> = [];
+
+if (enabled) {
+  const observer = new PerformanceObserver(list => {
+    for (const entry of list.getEntries()) {
+      collections.push({start: entry.startTime, duration: entry.duration, kind: (entry as any).detail?.kind ?? 0});
+    }
+  });
+
+  observer.observe({entryTypes: [`gc`]});
+}
+
+function collectionTime(start: number, end: number) {
+  let total = 0;
+  let count = 0;
+
+  for (const collection of collections) {
+    const overlap = Math.min(end, collection.start + collection.duration) - Math.max(start, collection.start);
+    if (overlap > 0) {
+      total += overlap;
+      count += 1;
+    }
+  }
+
+  return {total, count};
+}
 
 /**
  * Starts a wall-clock span and returns the function that ends it. Spans are
@@ -258,7 +286,20 @@ function flush() {
     exitAt: performance.now(),
     memory: process.memoryUsage(),
     resourceUsage: process.resourceUsage(),
-    spans: spans.map(({name, depth, start, end}) => ({name, depth, start, duration: (end ?? performance.now()) - start})),
+    spans: spans.map(({name, depth, start, end}) => {
+      const gc = collectionTime(start, end ?? performance.now());
+      return {name, depth, start, duration: (end ?? performance.now()) - start, gc: gc.total, gcCount: gc.count};
+    }),
+    gc: {
+      total: collections.reduce((sum, collection) => sum + collection.duration, 0),
+      count: collections.length,
+      // 1: scavenge, 2: minor mark-sweep, 4: mark-sweep-compact, 8: incremental marking, 16: weak callbacks
+      byKind: Object.fromEntries([...new Set(collections.map(collection => collection.kind))].map(kind => {
+        const ofKind = collections.filter(collection => collection.kind === kind);
+        return [kind, {count: ofKind.length, total: ofKind.reduce((sum, collection) => sum + collection.duration, 0)}];
+      })),
+    },
+    heap: require(`v8`).getHeapStatistics(),
     timers: Object.fromEntries(timers),
     counters: Object.fromEntries([...counters].map(([name, total]) => {
       const set = uniques.get(name);

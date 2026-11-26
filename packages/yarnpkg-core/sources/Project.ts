@@ -2330,7 +2330,7 @@ export class Project {
       for (const pluginPath of this.configuration.pluginPaths.values())
         modulePaths.add(npath.fromPortablePath(pluginPath));
 
-      for (const modulePath of [...modulePaths].sort()) {
+      for (const modulePath of [...modulePaths].sort())
         update(modulePath, await xfs.readFilePromise(npath.toPortablePath(modulePath)));
       }
     } catch {
