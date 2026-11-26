@@ -1477,6 +1477,26 @@ const copyPromise = async (dstDir: PortablePath, srcDir: PortablePath, {baseFs, 
       installProfile.count(`nm.copy.linkedFromStore`);
       return;
     }
+
+    // A package the store has never seen (no index) is added to it by the worker threads too, straight from its
+    // archive. With an index that doesn't check out, the store has to be verified or repaired: that stays here.
+    const indexPath = getStoreIndexPath(globalHardlinksStore, packageChecksum);
+    const archivePath = getArchivePart(srcDir, `.zip`);
+    const prefix = archivePath !== null ? srcDir.substring(archivePath.length).replace(/^\/+|\/+$/g, ``) : ``;
+    if (archivePath !== null && prefix !== `` && !xfs.existsSync(indexPath)) {
+      const stored = await installProfile.time(`nm.copy.storedByWorker`, () => materializer.storeFromArchive({
+        archivePath: npath.fromPortablePath(archivePath),
+        prefix,
+        dstDir: npath.fromPortablePath(dstDir),
+        indexPath: npath.fromPortablePath(indexPath),
+        storePath: npath.fromPortablePath(globalHardlinksStore),
+      }));
+
+      if (stored) {
+        installProfile.count(`nm.copy.storedByWorker`);
+        return;
+      }
+    }
   }
 
   if (materializer !== null && nmMode.value !== NodeModulesMode.HARDLINKS_GLOBAL) {

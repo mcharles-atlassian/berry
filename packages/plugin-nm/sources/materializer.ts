@@ -13,13 +13,15 @@ import {Worker}                        from 'worker_threads';
  * It only handles the cases that need nothing but the filesystem:
  *
  * - linking a package from the global hardlinks store, following its index;
+ * - adding a package to the global hardlinks store straight from its archive,
+ *   and linking it from there, when the store has never seen it;
  * - writing a package straight from its archive, when it's a plain zip file;
  * - writing a package whose files the main thread read from its archive;
  * - cloning a package that was already written somewhere else in node_modules;
  * - removing a package from node_modules.
  *
- * Anything else (fetching from the archive, verifying or repairing the store)
- * stays on the main thread.
+ * Anything else (archives that aren't plain zip files, verifying or repairing
+ * the store) stays on the main thread.
  */
 export class Materializer {
   private readonly workers: Array<{worker: Worker, pending: Set<number>, error: Error | null}> = [];
@@ -52,7 +54,7 @@ export class Materializer {
 
   // The workers are only started once there's something for them to do
   private startWorkers() {
-    const source = `(${materializerWorker.toString()})(require('worker_threads').parentPort, require('fs'), require('path'), require('zlib'), require('worker_threads').workerData)`;
+    const source = `(${materializerWorker.toString()})(require('worker_threads').parentPort, require('fs'), require('path'), require('zlib'), require('crypto'), require('worker_threads').workerData)`;
 
     for (let t = 0; t < this.size; ++t) {
       const worker = new Worker(source, {eval: true, workerData: {profile: installProfile.enabled}});
@@ -106,6 +108,19 @@ export class Materializer {
    */
   linkFromStore(opts: {dstDir: NativePath, indexPath: NativePath, storePath: NativePath, mtimeAccuracy: number}) {
     return this.run({kind: `store`, ...opts});
+  }
+
+  /**
+   * Adds a package to the global hardlinks store, and links it from there:
+   * the worker reads the archive, stores every file under the hash of its
+   * content, and writes the index of the package last, so that later installs
+   * can use `linkFromStore`. Resolves to `false`, with nothing left in the
+   * destination, if the archive isn't one the worker can read, or if the store
+   * isn't as expected (a stored file whose content differs, a store on another
+   * device); the regular code path then takes over, and repairs the store.
+   */
+  storeFromArchive(opts: {archivePath: NativePath, prefix: string, dstDir: NativePath, indexPath: NativePath, storePath: NativePath}) {
+    return this.run({kind: `storeArchive`, ...opts});
   }
 
   /**
@@ -208,6 +223,13 @@ type MaterializerRequestData = {
   storePath: NativePath;
   mtimeAccuracy: number;
 } | {
+  kind: `storeArchive`;
+  archivePath: NativePath;
+  prefix: string;
+  dstDir: NativePath;
+  indexPath: NativePath;
+  storePath: NativePath;
+} | {
   kind: `clone`;
   srcDir: NativePath;
   dstDir: NativePath;
@@ -246,7 +268,7 @@ type StoreIndexEntry = {
 };
 
 // Runs in the worker threads, from its source: it must not reference anything but its parameters
-function materializerWorker(parentPort: import('worker_threads').MessagePort, fs: typeof import('fs'), path: typeof import('path'), zlib: typeof import('zlib'), workerData: {profile: boolean}) {
+function materializerWorker(parentPort: import('worker_threads').MessagePort, fs: typeof import('fs'), path: typeof import('path'), zlib: typeof import('zlib'), crypto: typeof import('crypto'), workerData: {profile: boolean}) {
   // When the install is profiled, every filesystem call the worker makes is counted, and sent back with the response
   let ops: Record<string, number> = {};
   if (workerData.profile) {
@@ -264,6 +286,35 @@ function materializerWorker(parentPort: import('worker_threads').MessagePort, fs
       },
     });
   }
+
+  // Creates a directory, and records every directory that didn't exist before (a scope folder too), so that undoing
+  // removes the empty ones
+  const mkdirRecorded = (dir: string, createdDirs: Array<string>) => {
+    const firstCreated = fs.mkdirSync(dir, {recursive: true});
+    if (typeof firstCreated === `undefined`)
+      return;
+
+    const created = [dir];
+    for (let parent = path.dirname(dir); parent.length >= firstCreated.length && parent !== created[created.length - 1]; parent = path.dirname(parent))
+      created.push(parent);
+
+    createdDirs.push(...created.reverse());
+  };
+
+  const undo = (createdFiles: Array<string>, createdDirs: Array<string>) => {
+    for (const file of createdFiles.reverse()) {
+      try {
+        fs.rmSync(file, {force: true});
+      } catch {}
+    }
+
+    // Only empty directories are removed: another package of the same scope may be written at the same time
+    for (const dir of createdDirs.reverse()) {
+      try {
+        fs.rmdirSync(dir);
+      } catch {}
+    }
+  };
 
   const linkFromStore = ({dstDir, indexPath, storePath, mtimeAccuracy}: {dstDir: string, indexPath: string, storePath: string, mtimeAccuracy: number}) => {
     let entries: Array<[string, StoreIndexEntry]>;
@@ -303,19 +354,7 @@ function materializerWorker(parentPort: import('worker_threads').MessagePort, fs
 
     const createdFiles: Array<string> = [];
     const createdDirs: Array<string> = [];
-
-    // Records every directory it creates (a scope folder too), so that undoing removes the empty ones
-    const mkdir = (dir: string) => {
-      const firstCreated = fs.mkdirSync(dir, {recursive: true});
-      if (typeof firstCreated === `undefined`)
-        return;
-
-      const created = [dir];
-      for (let parent = path.dirname(dir); parent.length >= firstCreated.length && parent !== created[created.length - 1]; parent = path.dirname(parent))
-        created.push(parent);
-
-      createdDirs.push(...created.reverse());
-    };
+    const mkdir = (dir: string) => mkdirRecorded(dir, createdDirs);
 
     try {
       mkdir(dstDir);
@@ -343,19 +382,7 @@ function materializerWorker(parentPort: import('worker_threads').MessagePort, fs
       }
     } catch {
       // The store changed under our feet: undo what we did, and let the main thread do it again
-      for (const file of createdFiles.reverse()) {
-        try {
-          fs.rmSync(file, {force: true});
-        } catch {}
-      }
-
-      // Only empty directories are removed: another package of the same scope may be written at the same time
-      for (const dir of createdDirs.reverse()) {
-        try {
-          fs.rmdirSync(dir);
-        } catch {}
-      }
-
+      undo(createdFiles, createdDirs);
       return false;
     }
 
@@ -491,14 +518,27 @@ function materializerWorker(parentPort: import('worker_threads').MessagePort, fs
     return entries;
   };
 
-  // Writes the same tree as `writePackageFromArchive` in NodeModulesLinker does through the zip layer
-  const extract = ({archivePath, prefix, dstDir}: {archivePath: string, prefix: string, dstDir: string}) => {
+  type OpenPackage = {
+    fd: number;
+    // Every folder of the package, parents first
+    directories: Array<string>;
+    // Files and symlinks, in the order of the archive
+    files: Map<string, ZipEntry>;
+    readContent: (entry: ZipEntry) => Buffer;
+  };
+
+  // Reads the listing of a package in its archive: the same view of it as the zip layer gives to
+  // `writePackageFromArchive` in NodeModulesLinker. Returns null for the archives that are left to the zip layer.
+  // The caller closes `fd`.
+  const openPackage = (archivePath: string, prefix: string): OpenPackage | null => {
     const fd = fs.openSync(archivePath, `r`);
     try {
       // A folder whose name ends with .zip, somewhere above the archive: the zip layer knows how to tell
       const archiveStat = fs.fstatSync(fd);
-      if (!archiveStat.isFile())
-        return false;
+      if (!archiveStat.isFile()) {
+        fs.closeSync(fd);
+        return null;
+      }
 
       const fileSize = archiveStat.size;
 
@@ -506,7 +546,8 @@ function materializerWorker(parentPort: import('worker_threads').MessagePort, fs
       if (fileSize <= WHOLE_ARCHIVE_LIMIT) {
         archive = Buffer.allocUnsafe(fileSize);
         if (fs.readSync(fd, archive, 0, fileSize, 0) !== fileSize) {
-          return false;
+          fs.closeSync(fd);
+          return null;
         }
       }
 
@@ -524,77 +565,81 @@ function materializerWorker(parentPort: import('worker_threads').MessagePort, fs
         return buffer;
       };
 
-      const zipEntries = readZipEntries(read, fileSize);
-      if (zipEntries === null)
-        return false;
+      const listing = ((): {directories: Set<string>, files: Map<string, ZipEntry>} | null => {
+        const zipEntries = readZipEntries(read, fileSize);
+        if (zipEntries === null)
+          return null;
 
-      // Same view of the archive as the zip layer builds: every parent of an entry is a folder, and of two entries
-      // of the same name the last one wins
-      const root = `${prefix}/`;
-      const directories = new Set<string>();
-      const files = new Map<string, ZipEntry>();
+        // Same view of the archive as the zip layer builds: every parent of an entry is a folder, and of two entries
+        // of the same name the last one wins
+        const root = `${prefix}/`;
+        const directories = new Set<string>();
+        const files = new Map<string, ZipEntry>();
 
-      const addParents = (relativePath: string) => {
-        for (let idx = relativePath.lastIndexOf(`/`); idx !== -1; idx = relativePath.lastIndexOf(`/`, idx - 1)) {
-          const parent = relativePath.substring(0, idx);
-          if (directories.has(parent))
-            break;
+        const addParents = (relativePath: string) => {
+          for (let idx = relativePath.lastIndexOf(`/`); idx !== -1; idx = relativePath.lastIndexOf(`/`, idx - 1)) {
+            const parent = relativePath.substring(0, idx);
+            if (directories.has(parent))
+              break;
 
-          directories.add(parent);
-        }
-      };
+            directories.add(parent);
+          }
+        };
 
-      let found = false;
-      for (const entry of zipEntries) {
-        const isDirectory = entry.name.endsWith(`/`);
-        const name = isDirectory ? entry.name.slice(0, -1) : entry.name;
+        let found = false;
+        for (const entry of zipEntries) {
+          const isDirectory = entry.name.endsWith(`/`);
+          const name = isDirectory ? entry.name.slice(0, -1) : entry.name;
 
-        // Names the zip layer would have to normalize; none of the archives Yarn generates has any
-        if (name.startsWith(`/`) || name.includes(`\\`) || name.split(`/`).some(segment => segment === `` || segment === `.` || segment === `..`))
-          return false;
+          // Names the zip layer would have to normalize; none of the archives Yarn generates has any
+          if (name.startsWith(`/`) || name.includes(`\\`) || name.split(`/`).some(segment => segment === `` || segment === `.` || segment === `..`))
+            return null;
 
-        if (name === prefix) {
+          if (name === prefix) {
+            found = true;
+            continue;
+          }
+
+          if (!name.startsWith(root))
+            continue;
+
           found = true;
-          continue;
+
+          const relativePath = name.substring(root.length);
+
+          // The package's own node_modules folder is created, but left empty
+          if (relativePath === `node_modules` || relativePath.startsWith(`node_modules/`)) {
+            directories.add(`node_modules`);
+            continue;
+          }
+
+          addParents(relativePath);
+
+          if (isDirectory) {
+            directories.add(relativePath);
+            files.delete(relativePath);
+          } else {
+            files.set(relativePath, entry);
+          }
         }
 
-        if (!name.startsWith(root))
-          continue;
+        if (!found)
+          return null;
 
-        found = true;
+        // An entry that's both a file and a folder is a folder for the zip layer; leave those to it
+        for (const relativePath of files.keys())
+          if (directories.has(relativePath))
+            return null;
 
-        const relativePath = name.substring(root.length);
+        return {directories, files};
+      })();
 
-        // The package's own node_modules folder is created, but left empty
-        if (relativePath === `node_modules` || relativePath.startsWith(`node_modules/`)) {
-          directories.add(`node_modules`);
-          continue;
-        }
-
-        addParents(relativePath);
-
-        if (isDirectory) {
-          directories.add(relativePath);
-          files.delete(relativePath);
-        } else {
-          files.set(relativePath, entry);
-        }
+      if (listing === null) {
+        fs.closeSync(fd);
+        return null;
       }
 
-      if (!found)
-        return false;
-
-      // An entry that's both a file and a folder is a folder for the zip layer; leave those to it
-      for (const relativePath of files.keys())
-        if (directories.has(relativePath))
-          return false;
-
-      fs.mkdirSync(dstDir, {recursive: true});
-
-      for (const relativePath of [...directories].sort())
-        fs.mkdirSync(path.join(dstDir, relativePath), {recursive: true});
-
-      for (const [relativePath, entry] of files) {
+      const readContent = (entry: ZipEntry) => {
         const header = read(entry.localHeaderOffset, 30);
         if (header.readUInt32LE(0) !== 0x04034b50)
           throw new Error(`Invalid zip archive (${archivePath})`);
@@ -609,9 +654,35 @@ function materializerWorker(parentPort: import('worker_threads').MessagePort, fs
         if (content.length !== entry.size)
           throw new Error(`Invalid zip archive (${archivePath}): ${entry.name} is ${content.length} bytes long instead of ${entry.size}`);
 
+        return content;
+      };
+
+      return {fd, directories: [...listing.directories].sort(), files: listing.files, readContent};
+    } catch (error) {
+      fs.closeSync(fd);
+      throw error;
+    }
+  };
+
+  const isSymlinkEntry = (entry: ZipEntry) => entry.isUnix && (entry.unixMode & 0o170000) === 0o120000;
+
+  // Writes the same tree as `writePackageFromArchive` in NodeModulesLinker does through the zip layer
+  const extract = ({archivePath, prefix, dstDir}: {archivePath: string, prefix: string, dstDir: string}) => {
+    const pkg = openPackage(archivePath, prefix);
+    if (pkg === null)
+      return false;
+
+    try {
+      fs.mkdirSync(dstDir, {recursive: true});
+
+      for (const relativePath of pkg.directories)
+        fs.mkdirSync(path.join(dstDir, relativePath), {recursive: true});
+
+      for (const [relativePath, entry] of pkg.files) {
+        const content = pkg.readContent(entry);
         const dstPath = path.join(dstDir, relativePath);
 
-        if (entry.isUnix && (entry.unixMode & 0o170000) === 0o120000) {
+        if (isSymlinkEntry(entry)) {
           const dstDirname = path.dirname(dstPath);
           fs.symlinkSync(path.relative(dstDirname, path.resolve(dstDirname, content.toString())), dstPath);
         } else {
@@ -627,7 +698,110 @@ function materializerWorker(parentPort: import('worker_threads').MessagePort, fs
 
       return true;
     } finally {
-      fs.closeSync(fd);
+      fs.closeSync(pkg.fd);
+    }
+  };
+
+  // What `copyPromise` in NodeModulesLinker does on the main thread for a package the global hardlinks store has no
+  // index of: every file goes into the store under the hash of its content, unless it's there already, the package
+  // folder gets a link to it, and the index is written once everything is in place.
+  const storeFromArchive = ({archivePath, prefix, dstDir, indexPath, storePath}: {archivePath: string, prefix: string, dstDir: string, indexPath: string, storePath: string}) => {
+    const pkg = openPackage(archivePath, prefix);
+    if (pkg === null)
+      return false;
+
+    const createdFiles: Array<string> = [];
+    const createdDirs: Array<string> = [];
+
+    try {
+      const index: Array<[string, StoreIndexEntry]> = [];
+
+      mkdirRecorded(dstDir, createdDirs);
+
+      for (const relativePath of pkg.directories) {
+        mkdirRecorded(path.join(dstDir, relativePath), createdDirs);
+        index.push([relativePath, {kind: `directory`}]);
+      }
+
+      for (const [relativePath, entry] of pkg.files) {
+        const content = pkg.readContent(entry);
+        const dstPath = path.join(dstDir, relativePath);
+
+        if (isSymlinkEntry(entry)) {
+          const symlinkTo = content.toString();
+          const dstDirname = path.dirname(dstPath);
+          fs.symlinkSync(path.relative(dstDirname, path.resolve(dstDirname, symlinkTo)), dstPath);
+          createdFiles.push(dstPath);
+          index.push([relativePath, {kind: `symlink`, symlinkTo}]);
+          continue;
+        }
+
+        const digest = crypto.createHash(`sha1`).update(content).digest(`hex`);
+        const contentPath = path.join(storePath, digest.substring(0, 2), `${digest.substring(2)}.dat`);
+
+        let stats;
+        try {
+          stats = fs.statSync(contentPath);
+        } catch {}
+
+        let mtimeMs: number;
+        if (typeof stats !== `undefined`) {
+          // Stored by another package, or by an earlier install. There's no index to say when it was last known
+          // to be intact, so its content is compared (the main thread hashes it); repairing is the main thread's job
+          if (!fs.readFileSync(contentPath).equals(content))
+            throw new Error(`Unexpected content in ${contentPath}`);
+
+          fs.linkSync(contentPath, dstPath);
+          createdFiles.push(dstPath);
+          mtimeMs = Math.ceil(stats.mtimeMs);
+        } else {
+          // The file is written where it belongs, and the store gets a link to it once it's complete. A file that's
+          // already there is never opened: it could share its inode with the store.
+          fs.writeFileSync(dstPath, content, {flag: `wx`});
+          createdFiles.push(dstPath);
+          mtimeMs = Math.ceil(fs.statSync(dstPath).mtimeMs);
+
+          try {
+            fs.linkSync(dstPath, contentPath);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== `EEXIST`)
+              throw error;
+
+            // Another thread or process stored the same content in the meantime: every copy shares the store's inode
+            fs.unlinkSync(dstPath);
+            fs.linkSync(contentPath, dstPath);
+            mtimeMs = Math.ceil(fs.statSync(contentPath).mtimeMs);
+          }
+        }
+
+        // Files have rw-r--r-- permissions by default
+        const mode = (entry.isUnix ? entry.unixMode : 0o644) & 0o777;
+        if (mode !== 0o644)
+          fs.chmodSync(dstPath, mode);
+
+        // The mode the zip layer reports, file type included
+        index.push([relativePath, {kind: `file`, mode: entry.isUnix ? entry.unixMode : 0o100644, digest, mtimeMs}]);
+      }
+
+      // Written under another name first: an index is either absent or complete
+      const tmpPath = path.join(storePath, `${crypto.randomBytes(16).toString(`hex`)}.tmp`);
+      fs.writeFileSync(tmpPath, JSON.stringify(Object.fromEntries(index)));
+      try {
+        fs.rmSync(indexPath, {force: true});
+        fs.linkSync(tmpPath, indexPath);
+      } catch {
+        // Written by someone else in the meantime
+      } finally {
+        fs.unlinkSync(tmpPath);
+      }
+
+      return true;
+    } catch {
+      // Nothing is left in the destination; what went into the store is complete, and stays there
+      undo(createdFiles, createdDirs);
+      return false;
+    } finally {
+      fs.closeSync(pkg.fd);
     }
   };
 
@@ -724,6 +898,8 @@ function materializerWorker(parentPort: import('worker_threads').MessagePort, fs
         response = {id: request.id, done: extract(request)};
       } else if (request.kind === `store`) {
         response = {id: request.id, done: linkFromStore(request)};
+      } else if (request.kind === `storeArchive`) {
+        response = {id: request.id, done: storeFromArchive(request)};
       } else if (request.kind === `write`) {
         write(request.dstDir, request.entries);
         response = {id: request.id, done: true};
