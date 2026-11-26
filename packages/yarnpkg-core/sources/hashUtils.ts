@@ -3,6 +3,7 @@ import {createHash, BinaryLike, webcrypto}       from 'crypto';
 import fastGlob                                  from 'fast-glob';
 
 import * as diagUtils                            from './diagUtils';
+import * as fetchDiagnostics                     from './fetchDiagnostics';
 
 export function makeHash<T extends string = string>(...args: Array<BinaryLike | null>): T {
   diagUtils.count(`makeHash.calls`);
@@ -41,20 +42,24 @@ export async function checksumFile(path: PortablePath, {baseFs, algorithm}: {bas
 
   try {
     const {size} = await baseFs.fstatPromise(fd);
+    fetchDiagnostics.count(`hash.files`);
+    fetchDiagnostics.count(`hash.bytes`, size);
     if (size <= SINGLE_READ_MAX_FILE_SIZE) {
       // One extra byte, to notice files that grew since we checked their size; anything unexpected (including short
       // reads) falls back to reading the file in chunks
       const content = Buffer.allocUnsafe(size + 1);
-      const bytesRead = await baseFs.readPromise(fd, content, 0, size + 1, 0);
+      const bytesRead = await fetchDiagnostics.time(`hash.read`, () => baseFs.readPromise(fd, content, 0, size + 1, 0));
 
       if (bytesRead === size) {
         const webcryptoAlgorithm = WEBCRYPTO_ALGORITHMS.get(algorithm);
         if (typeof webcryptoAlgorithm !== `undefined` && size >= WEBCRYPTO_MIN_FILE_SIZE)
-          return Buffer.from(await webcrypto.subtle.digest(webcryptoAlgorithm, content.subarray(0, size))).toString(`hex`);
+          return Buffer.from(await fetchDiagnostics.time(`hash.digest.threadpool`, () => webcrypto.subtle.digest(webcryptoAlgorithm, content.subarray(0, size)))).toString(`hex`);
 
-        return createHash(algorithm).update(content.subarray(0, size)).digest(`hex`);
+        return fetchDiagnostics.timeSync(`hash.digest.mainThread`, () => createHash(algorithm).update(content.subarray(0, size)).digest(`hex`));
       }
     }
+
+    fetchDiagnostics.count(`hash.chunkedFiles`);
 
     const CHUNK_SIZE = 65536;
     const chunk = Buffer.allocUnsafeSlow(CHUNK_SIZE);

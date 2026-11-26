@@ -35,6 +35,7 @@ import {YarnVersion}                                                    from './
 import * as diagUtils                                                   from './diagUtils';
 import {isFolderInside}                                                 from './folderUtils';
 import * as formatUtils                                                 from './formatUtils';
+import * as fetchDiagnostics                                            from './fetchDiagnostics';
 import * as hashUtils                                                   from './hashUtils';
 import * as installProfile                                              from './installProfile';
 import * as miscUtils                                                   from './miscUtils';
@@ -1293,6 +1294,8 @@ export class Project {
     const fetcher = userFetcher || this.configuration.makeFetcher();
     const fetcherOptions = {checksums: this.storedChecksums, project: this, cache, fetcher, report, cacheOptions};
 
+    const planStart = fetchDiagnostics.now();
+
     let locatorHashes = Array.from(
       new Set(
         miscUtils.sortMap(this.storedResolutions.values(), [
@@ -1318,6 +1321,11 @@ export class Project {
     const progress = Report.progressViaCounter(locatorHashes.length);
     await report.reportProgress(progress);
 
+    fetchDiagnostics.record(`fetch.plan`, planStart);
+    fetchDiagnostics.count(`fetch.locators`, locatorHashes.length);
+
+    const loopStart = fetchDiagnostics.now();
+
     // Workers pulling from a shared iterator, rather than one queued task per package: p-limit dequeues with
     // Array#shift, which is linear in the queue size and adds up to seconds with tens of thousands of packages. It must
     // stay an array iterator: those have no `return()`, so a worker that throws out of its loop (only an assertion
@@ -1328,8 +1336,17 @@ export class Project {
       if (!pkg)
         throw new Error(`Assertion failed: The locator should have been registered`);
 
-      if (structUtils.isVirtualLocator(pkg))
+      if (structUtils.isVirtualLocator(pkg)) {
+        fetchDiagnostics.count(`fetch.packages.virtual`);
         return;
+      }
+
+      const packageStart = fetchDiagnostics.now();
+      const packageKind = fetchDiagnostics.enabled
+        ? pkg.reference.slice(0, pkg.reference.indexOf(`:`) + 1) || `unknown:`
+        : ``;
+
+      fetchDiagnostics.record(`fetch.queueWait`, loopStart, packageStart);
 
       let fetchResult;
       try {
@@ -1349,6 +1366,9 @@ export class Project {
       if (fetchResult.releaseFs) {
         fetchResult.releaseFs();
       }
+
+      fetchDiagnostics.record(`fetch.package.${packageKind}`, packageStart);
+      fetchDiagnostics.recordSlow(`fetch.package`, packageStart, fetchDiagnostics.enabled ? structUtils.stringifyLocator(pkg) : ``);
     };
 
     await miscUtils.allSettledSafe(Array.from({length: FETCHER_CONCURRENCY}, async () => {
@@ -1361,11 +1381,15 @@ export class Project {
       }
     }));
 
+    fetchDiagnostics.record(`fetch.loop`, loopStart);
+    fetchDiagnostics.count(`fetch.cacheHits`, report.cacheHits.size);
+    fetchDiagnostics.count(`fetch.cacheMisses`, report.cacheMisses.size - initialCacheMisses.size);
+
     if (firstError)
       throw firstError;
 
     const cleanInfo = persistProject && mode !== InstallMode.UpdateLockfile
-      ? await this.cacheCleanup({cache, report})
+      ? await fetchDiagnostics.time(`fetch.cacheCleanup`, () => this.cacheCleanup({cache, report}))
       : null;
 
     const fetchCacheMisses = [...report.cacheMisses].filter(locatorHash => {
@@ -1448,13 +1472,15 @@ export class Project {
 
     let endSpan = installProfile.start(`link.fetchResults`);
 
-    const fetchResultsPerPackage = new Map(await miscUtils.allSettledSafe([...this.accessibleLocators].map(async locatorHash => {
+    fetchDiagnostics.count(`link.refetch.packages`, this.accessibleLocators.size);
+
+    const fetchResultsPerPackage = new Map(await fetchDiagnostics.time(`link.refetch`, () => miscUtils.allSettledSafe([...this.accessibleLocators].map(async locatorHash => {
       const pkg = this.storedPackages.get(locatorHash);
       if (!pkg)
         throw new Error(`Assertion failed: The locator should have been registered`);
 
       return [locatorHash, await fetcher.fetch(pkg, fetcherOptions)] as const;
-    })));
+    }))));
 
     const pendingPromises: Array<Promise<void>> = [];
 
@@ -2158,7 +2184,7 @@ export class Project {
     endStep = diagUtils.startSpan(`install.fetchStep`);
 
     await opts.report.startTimerPromise(`Fetch step`, async () => {
-      await installProfile.span(`install.fetch`, () => this.fetchEverything(opts));
+      await installProfile.span(`install.fetch`, () => fetchDiagnostics.phase(`install.fetch`, () => this.fetchEverything(opts)));
     });
 
     endStep();
@@ -2330,7 +2356,7 @@ export class Project {
       for (const pluginPath of this.configuration.pluginPaths.values())
         modulePaths.add(npath.fromPortablePath(pluginPath));
 
-      for (const modulePath of [...modulePaths].sort())
+      for (const modulePath of [...modulePaths].sort()) {
         update(modulePath, await xfs.readFilePromise(npath.toPortablePath(modulePath)));
       }
     } catch {

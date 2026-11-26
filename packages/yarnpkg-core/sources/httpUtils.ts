@@ -11,6 +11,7 @@ import {WrapNetworkRequestInfo}                   from './Plugin';
 import {ReportError}                              from './Report';
 import * as formatUtils                           from './formatUtils';
 import {MapValue, MapValueToObjectValue}          from './miscUtils';
+import * as fetchDiagnostics                      from './fetchDiagnostics';
 import * as miscUtils                             from './miscUtils';
 
 export type {RequestError}                       from 'got';
@@ -174,7 +175,13 @@ export type Options = {
 export async function request(target: string | URL, body: Body, {configuration, headers, jsonRequest, jsonResponse, method = Method.GET, wrapNetworkRequest}: Omit<Options, `customErrorMessage`>) {
   const options = {target, body, configuration, headers, jsonRequest, jsonResponse, method};
 
-  const realRequest = async () => await requestImpl(target, body, options);
+  const realRequest = async () => {
+    fetchDiagnostics.count(`network.requests`);
+    const response = await fetchDiagnostics.time(`network.request`, () => requestImpl(target, body, options));
+    if (fetchDiagnostics.enabled && Buffer.isBuffer(response.body))
+      fetchDiagnostics.count(`network.bytes`, response.body.length);
+    return response;
+  };
 
   const wrappedRequest = typeof wrapNetworkRequest !== `undefined`
     ? await wrapNetworkRequest(realRequest, options)
