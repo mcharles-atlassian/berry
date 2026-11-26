@@ -352,7 +352,7 @@ class NodeModulesInstaller implements Installer {
       },
     };
 
-    const {tree, errors, preserveSymlinksRequired} = installProfile.spanSync(`nm.buildTree`, () => buildNodeModulesTreeCached(pnpApi, {hoistingLimitsByCwd, selfReferencesByCwd, project: this.opts.project, packages: this.localStore.values()}));
+    const {tree, errors, preserveSymlinksRequired, key: treeKey} = installProfile.spanSync(`nm.buildTree`, () => buildNodeModulesTreeCached(pnpApi, {hoistingLimitsByCwd, selfReferencesByCwd, project: this.opts.project, packages: this.localStore.values()}));
     if (!tree) {
       for (const {messageName, text} of errors)
         this.opts.report.reportError(messageName, text);
@@ -361,7 +361,30 @@ class NodeModulesInstaller implements Installer {
     }
     const locatorMap = installProfile.spanSync(`nm.buildLocatorMap`, () => buildLocatorMap(tree));
 
-    const packageMap = installProfile.spanSync(`nm.buildPackageMap`, () => buildPackageMap(tree, {
+    // The package map is a large file that only depends on the tree; when the tree is the one the file was written
+    // from, and nothing touched the file since, there's no need to build it again just to find it unchanged
+    const packageMapPath = ppath.join(this.opts.project.cwd, NODE_MODULES, PACKAGE_MAP_FILE);
+    const packageMapKey = typeof treeKey !== `undefined`
+      ? `${treeKey}:${this.opts.project.configuration.get(`nodePackageMapType`)}`
+      : null;
+
+    const getPackageMapStamp = () => {
+      try {
+        const stats = xfs.statSync(packageMapPath);
+        return {size: stats.size, mtimeMs: stats.mtimeMs};
+      } catch {
+        return null;
+      }
+    };
+
+    const lastPackageMap = this.customData.packageMap;
+    const packageMapStamp = packageMapKey !== null && lastPackageMap?.key === packageMapKey ? getPackageMapStamp() : null;
+    const isPackageMapUpToDate = packageMapStamp !== null && packageMapStamp.size === lastPackageMap!.size && packageMapStamp.mtimeMs === lastPackageMap!.mtimeMs;
+
+    if (isPackageMapUpToDate)
+      installProfile.count(`nm.packageMap.unchanged`);
+
+    const packageMap = isPackageMapUpToDate ? null : installProfile.spanSync(`nm.buildPackageMap`, () => buildPackageMap(tree, {
       basePath: ppath.join(this.opts.project.cwd, NODE_MODULES),
       pnp: this.opts.project.configuration.get(`nodePackageMapType`) === NodePackageMapType.STANDARD
         ? pnpApi
@@ -389,6 +412,11 @@ class NodeModulesInstaller implements Installer {
     });
 
     endPersist();
+
+    if (packageMap !== null) {
+      const stamp = packageMapKey !== null ? getPackageMapStamp() : null;
+      this.customData.packageMap = stamp !== null ? {key: packageMapKey!, ...stamp} : undefined;
+    }
 
     await installProfile.span(`nm.packageDataCache.persist`, () => this.packageDataCache.persist());
 
@@ -470,7 +498,7 @@ function buildNodeModulesTreeCached(pnpApi: PnpApi, {hoistingLimitsByCwd, selfRe
   const mode = process.env.AFM_YARN_TREE_CACHE;
   // The hoister's debug levels add checks and logs of their own
   if (mode === `0` || typeof process.env.NM_DEBUG_LEVEL !== `undefined`)
-    return build();
+    return {...build(), key: undefined};
 
   const projectCwd = project.cwd;
   const cacheFolder = project.configuration.get(`cacheFolder`);
@@ -602,12 +630,12 @@ function buildNodeModulesTreeCached(pnpApi: PnpApi, {hoistingLimitsByCwd, selfRe
       xfs.utimesSync(cachePath, now, now);
     } catch {}
 
-    return {tree: cached.tree, errors: [], preserveSymlinksRequired: cached.preserveSymlinksRequired};
+    return {tree: cached.tree, errors: [], preserveSymlinksRequired: cached.preserveSymlinksRequired, key};
   }
 
   installProfile.count(`nm.treeCache.miss`);
 
-  const result = build();
+  const result = {...build(), key};
   if (result.tree === null || result.errors.length > 0)
     return result;
 
@@ -644,6 +672,8 @@ type NodeModulesCustomData = {
   missingBinTargets?: Array<PortablePath>;
   // The state file the last install wrote, which tells that node_modules comes from it (they're stored separately)
   stateFileHash?: string | null;
+  // The tree the package map file was last written from, and the file as it was right after
+  packageMap?: {key: string, size: number, mtimeMs: number};
 };
 
 // The content checksum of the package archive (used to address the global hardlinks store), without the cache key
@@ -1813,7 +1843,7 @@ type PersistNodeModulesOptions = {
   missingBinTargets: Array<PortablePath>;
 };
 
-async function persistNodeModules(preinstallState: InstallState, installState: NodeModulesLocatorMap, packageMap: ReturnType<typeof buildPackageMap>, opts: PersistNodeModulesOptions) {
+async function persistNodeModules(preinstallState: InstallState, installState: NodeModulesLocatorMap, packageMap: ReturnType<typeof buildPackageMap> | null, opts: PersistNodeModulesOptions) {
   // Most of the filesystem work is done from worker threads, when they're available
   const materializer = Materializer.create(opts.project.configuration);
   try {
@@ -1823,7 +1853,7 @@ async function persistNodeModules(preinstallState: InstallState, installState: N
   }
 }
 
-async function persistNodeModulesWith(materializer: Materializer | null, preinstallState: InstallState, installState: NodeModulesLocatorMap, packageMap: ReturnType<typeof buildPackageMap>, {baseFs, project, report, loadManifest, realLocatorChecksums, missingBinTargets}: PersistNodeModulesOptions) {
+async function persistNodeModulesWith(materializer: Materializer | null, preinstallState: InstallState, installState: NodeModulesLocatorMap, packageMap: ReturnType<typeof buildPackageMap> | null, {baseFs, project, report, loadManifest, realLocatorChecksums, missingBinTargets}: PersistNodeModulesOptions) {
   const rootNmDirPath = ppath.join(project.cwd, NODE_MODULES);
 
   const {
@@ -2212,9 +2242,13 @@ async function persistNodeModulesWith(materializer: Materializer | null, preinst
     endSpan = installProfile.start(`nm.persist.packageMap`);
 
     await xfs.mkdirPromise(rootNmDirPath, {recursive: true});
-    await xfs.changeFilePromise(ppath.join(rootNmDirPath, PACKAGE_MAP_FILE), JSON.stringify(packageMap, null, 2), {
-      automaticNewlines: true,
-    });
+
+    // Null when the file is known to be up to date
+    if (packageMap !== null) {
+      await xfs.changeFilePromise(ppath.join(rootNmDirPath, PACKAGE_MAP_FILE), JSON.stringify(packageMap, null, 2), {
+        automaticNewlines: true,
+      });
+    }
 
     endSpan();
     endSpan = installProfile.start(`nm.persist.bins.plan`);
