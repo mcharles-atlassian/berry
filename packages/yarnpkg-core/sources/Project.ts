@@ -1738,7 +1738,7 @@ export class Project {
         else
           report.reportInfo(MessageName.MUST_BUILD, `${structUtils.prettyLocator(this.configuration, pkg)} must be built because it never has been before or the last one failed`);
 
-        const pkgBuilds = buildInfo.buildLocations.map(location => buildLimit(async () => {
+        const pkgBuilds = buildInfo.buildLocations.map(location => buildLimit(() => installProfile.time(`link.build ${structUtils.stringifyLocator(pkg)}`, async () => {
           if (!ppath.isAbsolute(location))
             throw new Error(`Assertion failed: Expected the build location to be absolute (not ${location})`);
 
@@ -1810,7 +1810,7 @@ export class Project {
           }
 
           return true;
-        }));
+        })));
 
         buildPromises.push(
           ...pkgBuilds,
