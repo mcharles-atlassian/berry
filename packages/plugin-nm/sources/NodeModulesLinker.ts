@@ -151,8 +151,10 @@ class NodeModulesInstaller implements Installer {
 
   private realLocatorChecksums: Map<LocatorHash, string | null> = new Map();
 
+  private packageDataCache: PackageDataCache;
+
   constructor(private opts: LinkOptions) {
-    // Nothing to do
+    this.packageDataCache = new PackageDataCache(getPackageDataCachePath(opts.project.configuration));
   }
 
   private customData: NodeModulesCustomData = {
@@ -170,7 +172,7 @@ class NodeModulesInstaller implements Installer {
 
     let customPackageData = this.customData.store.get(pkg.locatorHash);
     if (typeof customPackageData === `undefined`) {
-      customPackageData = await installProfile.time(`nm.installPackage.extractPackageData`, () => extractCustomPackageData(pkg, fetchResult, {project: this.opts.project, packageChecksum}));
+      customPackageData = await installProfile.time(`nm.installPackage.extractPackageData`, () => extractCustomPackageData(pkg, fetchResult, {project: this.opts.project, packageChecksum, packageDataCache: this.packageDataCache}));
       if (pkg.linkType === LinkType.HARD) {
         this.customData.store.set(pkg.locatorHash, customPackageData);
       }
@@ -374,6 +376,8 @@ class NodeModulesInstaller implements Installer {
 
     endPersist();
 
+    await installProfile.span(`nm.packageDataCache.persist`, () => this.packageDataCache.persist());
+
     this.customData.missingBinTargets = missingBinTargets;
     this.customData.stateFileHash = await installProfile.span(`nm.stateFileHash`, () => getStateFileHash(this.opts.project));
 
@@ -417,8 +421,7 @@ class NodeModulesInstaller implements Installer {
 }
 
 
-type UnboxPromise<T extends Promise<any>> = T extends Promise<infer U> ? U : never;
-type CustomPackageData = UnboxPromise<ReturnType<typeof extractCustomPackageData>>;
+type CustomPackageData = ReturnType<typeof makeCustomPackageData>;
 
 type NodeModulesCustomData = {
   store: Map<LocatorHash, CustomPackageData>;
@@ -445,11 +448,22 @@ async function getPackageChecksum(pkg: Package, fetchResult: FetchResult, projec
   return null;
 }
 
-async function extractCustomPackageData(pkg: Package, fetchResult: FetchResult, {project, packageChecksum}: {project: Project, packageChecksum: string | null}) {
+async function extractCustomPackageData(pkg: Package, fetchResult: FetchResult, {project, packageChecksum, packageDataCache}: {project: Project, packageChecksum: string | null, packageDataCache: PackageDataCache}) {
   // Workspaces aren't cached (their manifest can change between installs), but the project already loaded them
   const workspace = project.tryWorkspaceByLocator(pkg);
   if (workspace !== null)
     return makeCustomPackageData(workspace.manifest, jsInstallUtils.hasBindingGyp(fetchResult));
+
+  // An archive always holds the same manifest, so what was read from it once (by any install, of any project) is
+  // remembered by checksum. Without this, an install that starts without an install state (a new clone or worktree,
+  // or one whose state was removed) opens every archive, which costs more than writing the packages on macOS.
+  if (packageChecksum !== null) {
+    const cachedPackageData = packageDataCache.get(packageChecksum);
+    if (cachedPackageData !== null) {
+      installProfile.count(`nm.installPackage.packageDataCached`);
+      return cachedPackageData;
+    }
+  }
 
   // Packages already in the global store can be read from there, which is much cheaper than opening their archive
   if (packageChecksum !== null && project.configuration.get(`nmMode`) === NodeModulesMode.HARDLINKS_GLOBAL) {
@@ -459,8 +473,116 @@ async function extractCustomPackageData(pkg: Package, fetchResult: FetchResult, 
     }
   }
 
+  installProfile.count(`nm.installPackage.packageDataFromArchive`);
+
   const manifest = await Manifest.tryFind(fetchResult.prefixPath, {baseFs: fetchResult.packageFs}) ?? new Manifest();
-  return makeCustomPackageData(manifest, jsInstallUtils.hasBindingGyp(fetchResult));
+  const customPackageData = makeCustomPackageData(manifest, jsInstallUtils.hasBindingGyp(fetchResult));
+
+  if (packageChecksum !== null)
+    packageDataCache.set(packageChecksum, customPackageData);
+
+  return customPackageData;
+}
+
+const PACKAGE_DATA_CACHE_VERSION = 1;
+
+// Past this size the cache starts again from what the current install uses (it only ever grows otherwise)
+const PACKAGE_DATA_CACHE_LIMIT = 200000;
+
+function getPackageDataCachePath(configuration: Configuration) {
+  return ppath.join(configuration.get(`globalFolder`), `nm-package-data-v${PACKAGE_DATA_CACHE_VERSION}.json` as Filename);
+}
+
+// Most packages have no binaries, no install scripts and no binding.gyp; those are stored as 0
+type PackageDataCacheEntry = 0 | [hasBindingGyp: 0 | 1, bin: Array<[string, string]>, scripts: Array<[string, string]>];
+
+/**
+ * What the linker needs from the manifest of the packages installed on this machine (see `StorePackageData`), by
+ * archive checksum, in a single file of the global folder. It's read once, when the first package that isn't in the
+ * install state is installed, and written back at the end of the installs that added something to it.
+ *
+ * It's a cache: a missing, unreadable or outdated file only costs the time to read the archives again, and installs
+ * racing to update it at worst forget what the others just added.
+ */
+class PackageDataCache {
+  private entries: Map<string, PackageDataCacheEntry> | null = null;
+  private added: Map<string, PackageDataCacheEntry> = new Map();
+  private used: Set<string> = new Set();
+
+  constructor(private readonly path: PortablePath) {
+  }
+
+  private read() {
+    const entries = new Map<string, PackageDataCacheEntry>();
+
+    try {
+      const data = JSON.parse(xfs.readFileSync(this.path, `utf8`));
+      if (data?.version === PACKAGE_DATA_CACHE_VERSION && typeof data.packages === `object` && data.packages !== null) {
+        for (const [checksum, entry] of Object.entries(data.packages)) {
+          if (entry === 0 || (Array.isArray(entry) && entry.length === 3 && Array.isArray(entry[1]) && Array.isArray(entry[2]))) {
+            entries.set(checksum, entry as PackageDataCacheEntry);
+          }
+        }
+      }
+    } catch {}
+
+    return entries;
+  }
+
+  get(packageChecksum: string): CustomPackageData | null {
+    this.entries ??= installProfile.timeSync(`nm.packageDataCache.read`, () => this.read());
+
+    const entry = this.entries.get(packageChecksum);
+    if (typeof entry === `undefined`)
+      return null;
+
+    this.used.add(packageChecksum);
+
+    const [hasBindingGyp, bin, scripts] = entry === 0 ? [0, [], []] : entry;
+
+    return {
+      manifest: {
+        bin: new Map(bin as Array<[string, PortablePath]>),
+        scripts: new Map(scripts),
+      },
+      misc: {
+        hasBindingGyp: hasBindingGyp === 1,
+      },
+    };
+  }
+
+  set(packageChecksum: string, {manifest, misc}: CustomPackageData) {
+    const entry: PackageDataCacheEntry = manifest.bin.size === 0 && manifest.scripts.size === 0 && !misc.hasBindingGyp
+      ? 0
+      : [misc.hasBindingGyp ? 1 : 0, [...manifest.bin], [...manifest.scripts]];
+
+    this.added.set(packageChecksum, entry);
+    this.entries?.set(packageChecksum, entry);
+  }
+
+  async persist() {
+    if (this.added.size === 0)
+      return;
+
+    // Read again, in case another install added its own packages in the meantime
+    let entries = this.read();
+    if (entries.size + this.added.size > PACKAGE_DATA_CACHE_LIMIT)
+      entries = new Map([...entries].filter(([checksum]) => this.used.has(checksum)));
+
+    for (const [checksum, entry] of this.added)
+      entries.set(checksum, entry);
+
+    this.added.clear();
+
+    const tmpPath = `${this.path}.${process.pid}-${crypto.randomBytes(4).toString(`hex`)}.tmp` as PortablePath;
+    try {
+      await xfs.mkdirPromise(ppath.dirname(this.path), {recursive: true});
+      await xfs.writeFilePromise(tmpPath, JSON.stringify({version: PACKAGE_DATA_CACHE_VERSION, packages: Object.fromEntries(entries)}));
+      await xfs.renamePromise(tmpPath, this.path);
+    } catch {
+      await xfs.removePromise(tmpPath).catch(() => {});
+    }
+  }
 }
 
 /**
