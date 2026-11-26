@@ -14,6 +14,9 @@ const outputPath = process.env.AFM_YARN_INSTALL_PROFILE;
 
 export const enabled = typeof outputPath === `string` && outputPath.length > 0;
 
+// Build scripts may run Yarn themselves; those processes must not overwrite the report of the install that started them
+delete process.env.AFM_YARN_INSTALL_PROFILE;
+
 type Span = {
   name: string;
   start: number;
