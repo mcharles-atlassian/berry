@@ -3,11 +3,11 @@ import {installProfile}                                                     from
 import {Locator, Package, FinalizeInstallStatus, hashUtils}                 from '@yarnpkg/core';
 import {Linker, LinkOptions, MinimalLinkOptions, LinkType, WindowsLinkType} from '@yarnpkg/core';
 import {LocatorHash, Descriptor, DependencyMeta, Configuration}             from '@yarnpkg/core';
-import {MessageName, Project, FetchResult, Installer}                       from '@yarnpkg/core';
+import {MessageName, Project, FetchResult, Installer, YarnVersion}          from '@yarnpkg/core';
 import {PortablePath, npath, ppath, Filename}                               from '@yarnpkg/fslib';
 import {VirtualFS, xfs, FakeFS, NativePath}                                 from '@yarnpkg/fslib';
 import {ZipOpenFS, getArchivePart}                                          from '@yarnpkg/libzip';
-import {buildNodeModulesTree, buildPackageMap}                              from '@yarnpkg/nm';
+import {buildNodeModulesTree, buildPackageMap, NodeModulesTree}             from '@yarnpkg/nm';
 import {NodeModulesLocatorMap, buildLocatorMap, NodeModulesHoistingLimits}  from '@yarnpkg/nm';
 import {parseSyml}                                                          from '@yarnpkg/parsers';
 import {NodePackageMapType, jsInstallUtils}                                 from '@yarnpkg/plugin-pnp';
@@ -16,6 +16,7 @@ import cmdShim                                                              from
 import {UsageError}                                                         from 'clipanion';
 import crypto                                                               from 'crypto';
 import fs                                                                   from 'fs';
+import zlib                                                                 from 'zlib';
 
 import {DirCloner, cloneDirInto, ensureDirCloneSlot}                        from './dirClone';
 import {getDirCloneSlot, startDirCloner}                                    from './dirClone';
@@ -283,6 +284,12 @@ class NodeModulesInstaller implements Installer {
       return [workspace.relativeCwd, selfReferences];
     }));
 
+    // The tree builder asks for the same packages over and over (once per dependency edge); looking them up by the
+    // name and reference it already has avoids recomputing their locator hash every time
+    const pnpNodes = new Map<string, PackageInformation<NativePath>>();
+    for (const {pkg, pnpNode} of this.localStore.values())
+      pnpNodes.set(`${structUtils.stringifyIdent(pkg)}@${pkg.reference}`, pnpNode);
+
     const pnpApi: PnpApi = {
       VERSIONS: {
         std: 1,
@@ -305,6 +312,13 @@ class NodeModulesInstaller implements Installer {
         });
       },
       getPackageInformation: pnpLocator => {
+        if (pnpLocator.reference !== null) {
+          const pnpNode = pnpNodes.get(`${pnpLocator.name}@${pnpLocator.reference}`);
+          if (typeof pnpNode !== `undefined`) {
+            return pnpNode;
+          }
+        }
+
         const locator = pnpLocator.reference === null
           ? this.opts.project.topLevelWorkspace.anchoredLocator
           : structUtils.makeLocator(structUtils.parseIdent(pnpLocator.name), pnpLocator.reference);
@@ -338,7 +352,7 @@ class NodeModulesInstaller implements Installer {
       },
     };
 
-    const {tree, errors, preserveSymlinksRequired} = installProfile.spanSync(`nm.buildTree`, () => buildNodeModulesTree(pnpApi, {pnpifyFs: false, validateExternalSoftLinks: true, hoistingLimitsByCwd, project: this.opts.project, selfReferencesByCwd}));
+    const {tree, errors, preserveSymlinksRequired} = installProfile.spanSync(`nm.buildTree`, () => buildNodeModulesTreeCached(pnpApi, {hoistingLimitsByCwd, selfReferencesByCwd, project: this.opts.project, packages: this.localStore.values()}));
     if (!tree) {
       for (const {messageName, text} of errors)
         this.opts.report.reportError(messageName, text);
@@ -422,6 +436,207 @@ class NodeModulesInstaller implements Installer {
 
 
 type CustomPackageData = ReturnType<typeof makeCustomPackageData>;
+
+const TREE_CACHE_VERSION = 1;
+
+// How many trees are kept in the global folder (the least recently used ones go first)
+const TREE_CACHE_SIZE = 8;
+
+type TreeCacheOptions = {
+  hoistingLimitsByCwd: Map<PortablePath, NodeModulesHoistingLimits>;
+  selfReferencesByCwd: Map<PortablePath, boolean>;
+  project: Project;
+  packages: Iterable<{pkg: Package, pnpNode: PackageInformation<NativePath>}>;
+};
+
+type SerializedTreeNode =
+  | [location: string, dirList: Array<string>]
+  | [location: string, locator: string, target: string, linkType: string, nodePath: string, aliases: Array<string>];
+
+/**
+ * Working out where every package goes (hoisting) takes several seconds on a large project, and its outcome only
+ * depends on the dependency graph: the packages, what they depend on, the workspaces and the hoisting settings. So
+ * the outcome is kept in the global folder, under a hash of all of that, and reused by the installs that start from
+ * the same graph: a reinstall after node_modules was removed, another checkout or worktree of the same revision, or
+ * an install that changes nothing.
+ *
+ * Paths inside the project and inside the cache folder are stored relative to them, so that the checkouts of a
+ * machine can share their trees. `AFM_YARN_TREE_CACHE=0` turns the cache off, and `AFM_YARN_TREE_CACHE=verify`
+ * builds the tree anyway and fails the install if it differs from the cached one.
+ */
+function buildNodeModulesTreeCached(pnpApi: PnpApi, {hoistingLimitsByCwd, selfReferencesByCwd, project, packages}: TreeCacheOptions) {
+  const build = () => buildNodeModulesTree(pnpApi, {pnpifyFs: false, validateExternalSoftLinks: true, hoistingLimitsByCwd, project, selfReferencesByCwd});
+
+  const mode = process.env.AFM_YARN_TREE_CACHE;
+  // The hoister's debug levels add checks and logs of their own
+  if (mode === `0` || typeof process.env.NM_DEBUG_LEVEL !== `undefined`)
+    return build();
+
+  const projectCwd = project.cwd;
+  const cacheFolder = project.configuration.get(`cacheFolder`);
+
+  const encodePath = (p: string) => {
+    if (p === projectCwd)
+      return `P:`;
+    if (p.startsWith(projectCwd) && p[projectCwd.length] === ppath.sep)
+      return `P:${p.substring(projectCwd.length)}`;
+    if (p.startsWith(cacheFolder) && p[cacheFolder.length] === ppath.sep)
+      return `C:${p.substring(cacheFolder.length)}`;
+
+    return p;
+  };
+
+  const decodePath = (p: string) => {
+    if (p.startsWith(`P:`))
+      return `${projectCwd}${p.substring(2)}` as PortablePath;
+    if (p.startsWith(`C:`))
+      return `${cacheFolder}${p.substring(2)}` as PortablePath;
+
+    return p as PortablePath;
+  };
+
+  const key = installProfile.spanSync(`nm.treeCache.key`, () => {
+    const hash = crypto.createHash(`sha256`);
+    const add = (...parts: Array<string>) => {
+      for (const part of parts) {
+        hash.update(part);
+        hash.update(`\0`);
+      }
+    };
+
+    // Everything `buildNodeModulesTree` reads, in the order it reads it (the hoister follows insertion order)
+    add(`${TREE_CACHE_VERSION}`, YarnVersion ?? ``, process.platform);
+
+    for (const workspace of project.workspaces) {
+      add(
+        workspace.relativeCwd,
+        structUtils.stringifyLocator(workspace.anchoredLocator),
+        workspace.manifest.name !== null ? `named` : `anonymous`,
+        hoistingLimitsByCwd.get(workspace.relativeCwd) ?? ``,
+        `${selfReferencesByCwd.get(workspace.relativeCwd)}`,
+      );
+
+      for (const descriptor of workspace.manifest.peerDependencies.values())
+        add(structUtils.stringifyIdent(descriptor));
+
+      add(`\x01`);
+
+      for (const identString of workspace.manifest.peerDependenciesMeta.keys())
+        add(identString);
+
+      add(`\x02`);
+    }
+
+    add(`\x03`);
+
+    for (const {pkg, pnpNode} of packages) {
+      add(
+        structUtils.stringifyLocator(pkg),
+        encodePath(npath.toPortablePath(pnpNode.packageLocation)),
+        pnpNode.linkType,
+        pnpNode.discardFromLookup ? `discard` : ``,
+      );
+
+      for (const [name, target] of pnpNode.packageDependencies)
+        add(name, target === null ? `\x01` : Array.isArray(target) ? `${target[0]}\x02${target[1]}` : target);
+
+      add(`\x02`);
+
+      for (const name of pnpNode.packagePeers)
+        add(name);
+
+      add(`\x03`);
+    }
+
+    return hash.digest(`hex`);
+  });
+
+  const cacheDir = ppath.join(project.configuration.get(`globalFolder`), `nm-tree-cache` as Filename, `v${TREE_CACHE_VERSION}` as Filename);
+  const cachePath = ppath.join(cacheDir, `${key}.json.gz` as Filename);
+
+  const serialize = (tree: NodeModulesTree, preserveSymlinksRequired: boolean) => {
+    const nodes: Array<SerializedTreeNode> = [];
+    for (const [location, node] of tree) {
+      if (node.dirList) {
+        nodes.push([encodePath(location), [...node.dirList]]);
+      } else {
+        nodes.push([encodePath(location), node.locator, encodePath(node.target), node.linkType, node.nodePath, node.aliases]);
+      }
+    }
+
+    return JSON.stringify({version: TREE_CACHE_VERSION, key, preserveSymlinksRequired, nodes});
+  };
+
+  let cached: {tree: NodeModulesTree, preserveSymlinksRequired: boolean} | null = null;
+  try {
+    const data = installProfile.spanSync(`nm.treeCache.read`, () => JSON.parse(zlib.gunzipSync(xfs.readFileSync(cachePath)).toString()));
+    if (data.version === TREE_CACHE_VERSION && data.key === key && Array.isArray(data.nodes)) {
+      const tree: NodeModulesTree = new Map();
+      for (const node of data.nodes as Array<SerializedTreeNode>) {
+        if (node.length === 2) {
+          tree.set(decodePath(node[0]), {dirList: new Set(node[1] as Array<Filename>)});
+        } else {
+          tree.set(decodePath(node[0]), {locator: node[1], target: decodePath(node[2]), linkType: node[3] as LinkType, nodePath: node[4], aliases: node[5]} as any);
+        }
+      }
+
+      cached = {tree, preserveSymlinksRequired: data.preserveSymlinksRequired === true};
+    }
+  } catch {
+    // Missing or unreadable: the tree is built as usual
+  }
+
+  if (cached !== null) {
+    installProfile.count(`nm.treeCache.hit`);
+
+    if (mode === `verify`) {
+      const fresh = build();
+      if (fresh.tree === null || fresh.errors.length > 0 || serialize(fresh.tree, fresh.preserveSymlinksRequired) !== serialize(cached.tree, cached.preserveSymlinksRequired)) {
+        throw new Error(`Assertion failed: The cached node_modules tree (${npath.fromPortablePath(cachePath)}) differs from the one the hoister builds`);
+      }
+    }
+
+    // Marks the tree as recently used
+    try {
+      const now = new Date();
+      xfs.utimesSync(cachePath, now, now);
+    } catch {}
+
+    return {tree: cached.tree, errors: [], preserveSymlinksRequired: cached.preserveSymlinksRequired};
+  }
+
+  installProfile.count(`nm.treeCache.miss`);
+
+  const result = build();
+  if (result.tree === null || result.errors.length > 0)
+    return result;
+
+  const tree = result.tree;
+  installProfile.spanSync(`nm.treeCache.write`, () => {
+    const tmpPath = `${cachePath}.${process.pid}-${crypto.randomBytes(4).toString(`hex`)}.tmp` as PortablePath;
+    try {
+      xfs.mkdirSync(cacheDir, {recursive: true});
+      xfs.writeFileSync(tmpPath, zlib.gzipSync(serialize(tree, result.preserveSymlinksRequired), {level: 1}));
+      xfs.renameSync(tmpPath, cachePath);
+
+      const entries = xfs.readdirSync(cacheDir)
+        .filter(name => name.endsWith(`.json.gz`))
+        .map(name => ({name, mtimeMs: xfs.statSync(ppath.join(cacheDir, name)).mtimeMs}))
+        .sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+      for (const {name} of entries.slice(TREE_CACHE_SIZE)) {
+        xfs.removeSync(ppath.join(cacheDir, name));
+      }
+    } catch {
+      // It's a cache: failing to write it only costs the next install the time to build the tree again
+      try {
+        xfs.removeSync(tmpPath);
+      } catch {}
+    }
+  });
+
+  return result;
+}
 
 type NodeModulesCustomData = {
   store: Map<LocatorHash, CustomPackageData>;
