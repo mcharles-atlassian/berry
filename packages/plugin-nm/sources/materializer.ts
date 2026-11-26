@@ -36,8 +36,11 @@ export class Materializer {
     if (process.platform === `win32` || configuration.get(`taskPoolMode`) !== `workers`)
       return null;
 
-    // A few threads are enough to saturate the filesystem
-    const size = Math.min(configuration.get(`taskPoolConcurrency`), 8);
+    // A few threads are enough to saturate the filesystem; AFM_YARN_MATERIALIZER_THREADS overrides that for measurements
+    const override = Number(process.env.AFM_YARN_MATERIALIZER_THREADS);
+    const size = Number.isInteger(override) && override > 0
+      ? override
+      : Math.min(configuration.get(`taskPoolConcurrency`), 8);
     if (size < 2)
       return null;
 
