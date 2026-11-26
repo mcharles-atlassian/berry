@@ -361,11 +361,12 @@ class NodeModulesInstaller implements Installer {
     }
     const locatorMap = installProfile.spanSync(`nm.buildLocatorMap`, () => buildLocatorMap(tree));
 
-    // The package map is a large file that only depends on the tree; when the tree is the one the file was written
-    // from, and nothing touched the file since, there's no need to build it again just to find it unchanged
+    // The package map is a large file that only depends on the tree (and on where the project is, for the packages
+    // that live outside of it); when the tree is the one the file was written from, and nothing touched the file
+    // since, there's no need to build it again just to find it unchanged
     const packageMapPath = ppath.join(this.opts.project.cwd, NODE_MODULES, PACKAGE_MAP_FILE);
     const packageMapKey = typeof treeKey !== `undefined`
-      ? `${treeKey}:${this.opts.project.configuration.get(`nodePackageMapType`)}`
+      ? `${treeKey}:${this.opts.project.configuration.get(`nodePackageMapType`)}:${this.opts.project.cwd}`
       : null;
 
     const getPackageMapStamp = () => {
@@ -378,18 +379,33 @@ class NodeModulesInstaller implements Installer {
     };
 
     const lastPackageMap = this.customData.packageMap;
-    const packageMapStamp = packageMapKey !== null && lastPackageMap?.key === packageMapKey ? getPackageMapStamp() : null;
-    const isPackageMapUpToDate = packageMapStamp !== null && packageMapStamp.size === lastPackageMap!.size && packageMapStamp.mtimeMs === lastPackageMap!.mtimeMs;
+    let isPackageMapWritten = false;
 
-    if (isPackageMapUpToDate)
-      installProfile.count(`nm.packageMap.unchanged`);
+    const packageMap: PackageMapSource = {
+      // Asked right before the file would be written: by then the linker may have emptied node_modules (it does
+      // when it can't use the previous state), taking the file with it
+      isUpToDate: () => {
+        if (packageMapKey === null || typeof lastPackageMap === `undefined` || lastPackageMap.key !== packageMapKey)
+          return false;
 
-    const packageMap = isPackageMapUpToDate ? null : installProfile.spanSync(`nm.buildPackageMap`, () => buildPackageMap(tree, {
-      basePath: ppath.join(this.opts.project.cwd, NODE_MODULES),
-      pnp: this.opts.project.configuration.get(`nodePackageMapType`) === NodePackageMapType.STANDARD
-        ? pnpApi
-        : null,
-    }));
+        const stamp = getPackageMapStamp();
+        if (stamp === null || stamp.size !== lastPackageMap.size || stamp.mtimeMs !== lastPackageMap.mtimeMs)
+          return false;
+
+        installProfile.count(`nm.packageMap.unchanged`);
+        return true;
+      },
+      build: () => {
+        isPackageMapWritten = true;
+
+        return installProfile.spanSync(`nm.buildPackageMap`, () => buildPackageMap(tree, {
+          basePath: ppath.join(this.opts.project.cwd, NODE_MODULES),
+          pnp: this.opts.project.configuration.get(`nodePackageMapType`) === NodePackageMapType.STANDARD
+            ? pnpApi
+            : null,
+        }));
+      },
+    };
 
     const missingBinTargets: Array<PortablePath> = [];
 
@@ -413,7 +429,7 @@ class NodeModulesInstaller implements Installer {
 
     endPersist();
 
-    if (packageMap !== null) {
+    if (isPackageMapWritten) {
       const stamp = packageMapKey !== null ? getPackageMapStamp() : null;
       this.customData.packageMap = stamp !== null ? {key: packageMapKey!, ...stamp} : undefined;
     }
@@ -558,9 +574,15 @@ function buildNodeModulesTreeCached(pnpApi: PnpApi, {hoistingLimitsByCwd, selfRe
     add(`\x03`);
 
     for (const {pkg, pnpNode} of packages) {
+      const location = npath.toPortablePath(pnpNode.packageLocation);
+      // The tree stores where virtual packages really are. For one that lives outside of the project (a portal with
+      // peer dependencies), the virtual path is the same in every checkout laid out the same way, the real one isn't
+      const realLocation = VirtualFS.resolveVirtual(location);
+
       add(
         structUtils.stringifyLocator(pkg),
-        encodePath(npath.toPortablePath(pnpNode.packageLocation)),
+        encodePath(location),
+        realLocation !== location ? encodePath(realLocation) : ``,
         pnpNode.linkType,
         pnpNode.discardFromLookup ? `discard` : ``,
       );
@@ -647,13 +669,21 @@ function buildNodeModulesTreeCached(pnpApi: PnpApi, {hoistingLimitsByCwd, selfRe
       xfs.writeFileSync(tmpPath, zlib.gzipSync(serialize(tree, result.preserveSymlinksRequired), {level: 1}));
       xfs.renameSync(tmpPath, cachePath);
 
-      const entries = xfs.readdirSync(cacheDir)
+      const names = xfs.readdirSync(cacheDir);
+      const entries = names
         .filter(name => name.endsWith(`.json.gz`))
         .map(name => ({name, mtimeMs: xfs.statSync(ppath.join(cacheDir, name)).mtimeMs}))
         .sort((a, b) => b.mtimeMs - a.mtimeMs);
 
-      for (const {name} of entries.slice(TREE_CACHE_SIZE)) {
+      for (const {name} of entries.slice(TREE_CACHE_SIZE))
         xfs.removeSync(ppath.join(cacheDir, name));
+
+      // What an install that was killed between writing and renaming left behind
+      const staleTime = Date.now() - 60 * 60 * 1000;
+      for (const name of names) {
+        if (name.endsWith(`.tmp`) && xfs.statSync(ppath.join(cacheDir, name)).mtimeMs < staleTime) {
+          xfs.removeSync(ppath.join(cacheDir, name));
+        }
       }
     } catch {
       // It's a cache: failing to write it only costs the next install the time to build the tree again
@@ -765,8 +795,10 @@ class PackageDataCache {
     try {
       const data = JSON.parse(xfs.readFileSync(this.path, `utf8`));
       if (data?.version === PACKAGE_DATA_CACHE_VERSION && typeof data.packages === `object` && data.packages !== null) {
+        const isPairList = (value: unknown) => Array.isArray(value) && value.every(pair => Array.isArray(pair) && pair.length === 2 && typeof pair[0] === `string` && typeof pair[1] === `string`);
+
         for (const [checksum, entry] of Object.entries(data.packages)) {
-          if (entry === 0 || (Array.isArray(entry) && entry.length === 3 && Array.isArray(entry[1]) && Array.isArray(entry[2]))) {
+          if (entry === 0 || (Array.isArray(entry) && entry.length === 3 && (entry[0] === 0 || entry[0] === 1) && isPairList(entry[1]) && isPairList(entry[2]))) {
             entries.set(checksum, entry as PackageDataCacheEntry);
           }
         }
@@ -1855,7 +1887,13 @@ type PersistNodeModulesOptions = {
   missingBinTargets: Array<PortablePath>;
 };
 
-async function persistNodeModules(preinstallState: InstallState, installState: NodeModulesLocatorMap, packageMap: ReturnType<typeof buildPackageMap> | null, opts: PersistNodeModulesOptions) {
+// The package map of the tree being installed, built only if its file turns out to need writing
+type PackageMapSource = {
+  isUpToDate: () => boolean;
+  build: () => ReturnType<typeof buildPackageMap>;
+};
+
+async function persistNodeModules(preinstallState: InstallState, installState: NodeModulesLocatorMap, packageMap: PackageMapSource, opts: PersistNodeModulesOptions) {
   // Most of the filesystem work is done from worker threads, when they're available
   const materializer = Materializer.create(opts.project.configuration);
   try {
@@ -1865,7 +1903,7 @@ async function persistNodeModules(preinstallState: InstallState, installState: N
   }
 }
 
-async function persistNodeModulesWith(materializer: Materializer | null, preinstallState: InstallState, installState: NodeModulesLocatorMap, packageMap: ReturnType<typeof buildPackageMap> | null, {baseFs, project, report, loadManifest, realLocatorChecksums, missingBinTargets}: PersistNodeModulesOptions) {
+async function persistNodeModulesWith(materializer: Materializer | null, preinstallState: InstallState, installState: NodeModulesLocatorMap, packageMap: PackageMapSource, {baseFs, project, report, loadManifest, realLocatorChecksums, missingBinTargets}: PersistNodeModulesOptions) {
   const rootNmDirPath = ppath.join(project.cwd, NODE_MODULES);
 
   const {
@@ -2249,9 +2287,8 @@ async function persistNodeModulesWith(materializer: Materializer | null, preinst
 
     await xfs.mkdirPromise(rootNmDirPath, {recursive: true});
 
-    // Null when the file is known to be up to date
-    if (packageMap !== null) {
-      await xfs.changeFilePromise(ppath.join(rootNmDirPath, PACKAGE_MAP_FILE), JSON.stringify(packageMap, null, 2), {
+    if (!packageMap.isUpToDate()) {
+      await xfs.changeFilePromise(ppath.join(rootNmDirPath, PACKAGE_MAP_FILE), JSON.stringify(packageMap.build(), null, 2), {
         automaticNewlines: true,
       });
     }
@@ -2338,21 +2375,31 @@ async function persistBinSymlinks(previousBinSymlinks: BinSymlinkMap, binSymlink
         await xfs.removePromise(symlinkPath);
         await symlinkPromise(target, symlinkPath, windowsLinkType);
         if (ppath.contains(projectCwd, await xfs.realpathPromise(target)) !== null) {
-          // Most binaries are already executable in their archive. The copies of a package are clones of the same
-          // extracted folder, so if this one doesn't need the mode change, none of them does
-          if (packageCopies !== null && ((await xfs.statPromise(target)).mode & 0o777) === 0o755) {
-            installProfile.count(`nm.bins.alreadyExecutable`);
-            continue;
-          }
+          // Most binaries are already executable in their archive, and a stat costs less than a chmod
+          const makeExecutable = async (file: PortablePath) => {
+            const stats = await xfs.statPromise(file).catch(() => null);
+            if (stats === null)
+              return;
 
-          await xfs.chmodPromise(target, 0o755);
-          if (packageCopies !== null && target.split(ppath.sep).includes(NODE_MODULES)) {
-            // Cloned copies don't share inodes like hardlinked ones, so the mode has to reach each copy explicitly
-            const packageRoot = getLocationPackageRoot(target);
-            for (const copy of packageCopies.get(packageRoot) ?? []) {
-              const copyTarget = ppath.join(copy, ppath.relative(packageRoot, target));
-              if (copy !== packageRoot && await xfs.existsPromise(copyTarget)) {
-                await xfs.chmodPromise(copyTarget, 0o755);
+            if ((stats.mode & 0o7777) === 0o755) {
+              installProfile.count(`nm.bins.alreadyExecutable`);
+            } else {
+              await xfs.chmodPromise(file, 0o755);
+            }
+          };
+
+          if (packageCopies === null) {
+            await xfs.chmodPromise(target, 0o755);
+          } else {
+            await makeExecutable(target);
+
+            if (target.split(ppath.sep).includes(NODE_MODULES)) {
+              // Cloned copies don't share inodes like hardlinked ones, so the mode has to reach each copy explicitly
+              const packageRoot = getLocationPackageRoot(target);
+              for (const copy of packageCopies.get(packageRoot) ?? []) {
+                if (copy !== packageRoot) {
+                  await makeExecutable(ppath.join(copy, ppath.relative(packageRoot, target)));
+                }
               }
             }
           }

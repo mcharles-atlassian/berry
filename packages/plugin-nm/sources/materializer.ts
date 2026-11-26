@@ -377,6 +377,9 @@ function materializerWorker(parentPort: import('worker_threads').MessagePort, fs
 
   // Same parsing as `JsZipImpl` in @yarnpkg/libzip, except that archives it would reject (or that this reader
   // doesn't handle) yield null instead of an error: the main thread then deals with them
+  // Throws on anything that isn't valid UTF-8, instead of replacing it
+  const utf8Decoder = new TextDecoder(`utf-8`, {fatal: true});
+
   const readZipEntries = (read: (position: number, length: number) => Buffer, fileSize: number) => {
     if (fileSize < 22)
       return null;
@@ -443,18 +446,31 @@ function materializerWorker(parentPort: import('worker_threads').MessagePort, fs
       if (nameEnd > centralDir.length)
         return null;
 
-      // Names are only decoded as UTF-8; anything that isn't plain ASCII must be flagged as such
-      if ((flags & 0x0800) === 0) {
-        for (let u = nameStart; u < nameEnd; ++u) {
-          if (centralDir[u] >= 0x80) {
-            return null;
-          }
+      // Names are read the way libzip (behind the zip layer) reads them: plain ASCII as it is, and UTF-8 when the
+      // entry is flagged as such and valid. Anything else (control characters, other encodings, which libzip
+      // converts or rejects) is left to the zip layer.
+      let isAscii = true;
+      for (let u = nameStart; u < nameEnd; ++u) {
+        const byte = centralDir[u];
+        if (byte < 0x20 && byte !== 0x09 && byte !== 0x0a && byte !== 0x0d)
+          return null;
+
+        if (byte >= 0x80) {
+          isAscii = false;
         }
       }
 
-      const name = centralDir.toString(`utf8`, nameStart, nameEnd);
-      if (name.includes(`\0`))
+      if (!isAscii && (flags & 0x0800) === 0)
         return null;
+
+      let name: string;
+      try {
+        name = isAscii
+          ? centralDir.toString(`latin1`, nameStart, nameEnd)
+          : utf8Decoder.decode(centralDir.subarray(nameStart, nameEnd));
+      } catch {
+        return null;
+      }
 
       entries.push({
         name,
@@ -479,7 +495,12 @@ function materializerWorker(parentPort: import('worker_threads').MessagePort, fs
   const extract = ({archivePath, prefix, dstDir}: {archivePath: string, prefix: string, dstDir: string}) => {
     const fd = fs.openSync(archivePath, `r`);
     try {
-      const fileSize = fs.fstatSync(fd).size;
+      // A folder whose name ends with .zip, somewhere above the archive: the zip layer knows how to tell
+      const archiveStat = fs.fstatSync(fd);
+      if (!archiveStat.isFile())
+        return false;
+
+      const fileSize = archiveStat.size;
 
       let archive: Buffer | null = null;
       if (fileSize <= WHOLE_ARCHIVE_LIMIT) {
