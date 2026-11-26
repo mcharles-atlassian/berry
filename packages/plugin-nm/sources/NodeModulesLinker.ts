@@ -408,6 +408,7 @@ class NodeModulesInstaller implements Installer {
     };
 
     const missingBinTargets: Array<PortablePath> = [];
+    const repairedBinTargets: Array<PortablePath> = [];
 
     const endPersist = installProfile.start(`nm.persist`);
     await persistNodeModules(preinstallState, locatorMap, packageMap, {
@@ -416,6 +417,8 @@ class NodeModulesInstaller implements Installer {
       report: this.opts.report,
       realLocatorChecksums: this.realLocatorChecksums,
       missingBinTargets,
+      previouslyRepairedBinTargets: this.customData.repairedBinTargets ?? [],
+      repairedBinTargets,
       loadManifest: async locatorKey => {
         const locator = structUtils.parseLocator(locatorKey);
 
@@ -437,6 +440,7 @@ class NodeModulesInstaller implements Installer {
     await installProfile.span(`nm.packageDataCache.persist`, () => this.packageDataCache.persist());
 
     this.customData.missingBinTargets = missingBinTargets;
+    this.customData.repairedBinTargets = repairedBinTargets;
     this.customData.stateFileHash = await installProfile.span(`nm.stateFileHash`, () => getStateFileHash(this.opts.project));
 
     const endBuildRequests = installProfile.start(`nm.buildRequests`);
@@ -700,6 +704,9 @@ type NodeModulesCustomData = {
   store: Map<LocatorHash, CustomPackageData>;
   // The binary targets that didn't exist during the last install, whose links an install would add if they appeared
   missingBinTargets?: Array<PortablePath>;
+  // The binary targets whose absence made the last install write their package again. One that's gone once more
+  // was removed after the install (by a build script, say), and writing the package again would never end.
+  repairedBinTargets?: Array<PortablePath>;
   // The state file the last install wrote, which tells that node_modules comes from it (they're stored separately)
   stateFileHash?: string | null;
   // The tree the package map file was last written from, and the file as it was right after
@@ -1605,7 +1612,7 @@ const copyPromise = async (dstDir: PortablePath, srcDir: PortablePath, {baseFs, 
  *
  * @returns location tree and bin symlinks with modules, unavailable on disk, removed
  */
-function syncPreinstallStateWithDisk(locationTree: LocationTree, binSymlinks: BinSymlinkMap, stateMtimeMs: number, project: Project): {locationTree: LocationTree, binSymlinks: BinSymlinkMap, locatorLocations: Map<LocatorKey, Set<PortablePath>>, installChangedByUser: boolean, somethingMissing: boolean, missingBinTarget: boolean} {
+function syncPreinstallStateWithDisk(locationTree: LocationTree, binSymlinks: BinSymlinkMap, stateMtimeMs: number, project: Project, {previouslyRepairedBinTargets = []}: {previouslyRepairedBinTargets?: Array<PortablePath>} = {}): {locationTree: LocationTree, binSymlinks: BinSymlinkMap, locatorLocations: Map<LocatorKey, Set<PortablePath>>, installChangedByUser: boolean, somethingMissing: boolean, missingBinTarget: boolean, damagedLocations: Map<PortablePath, Array<PortablePath>>} {
   const refinedLocationTree: LocationTree = new Map();
   const refinedBinSymlinks = new Map();
   const locatorLocations = new Map();
@@ -1615,9 +1622,10 @@ function syncPreinstallStateWithDisk(locationTree: LocationTree, binSymlinks: Bi
 
   // A package folder can be on disk and still be incomplete: an install cut off by a crash, files removed by hand.
   // The only files of a package the linker knows by name are the targets of the binaries it linked, which were there
-  // when the links were made. A package that lost one is treated like a package that's gone, so that the install
-  // writes it again. Left alone, its link would dangle after every install, and none would ever be skipped again.
-  const damagedLocations = new Set<PortablePath>();
+  // when the links were made. A package that lost one is reported, with the targets it lost, so that the install
+  // writes its files again. Left alone, its link would dangle after every install, and none would be skipped again.
+  const damagedLocations = new Map<PortablePath, Array<PortablePath>>();
+  const repairedBefore = new Set(previouslyRepairedBinTargets);
   let missingBinTarget = false;
 
   for (const [location, symlinks] of binSymlinks) {
@@ -1631,6 +1639,11 @@ function syncPreinstallStateWithDisk(locationTree: LocationTree, binSymlinks: Bi
 
       missingBinTarget = true;
 
+      // The last install wrote this package again for this very target, and it's gone once more: something
+      // removes it after the install. The link is dropped instead, as for any target that doesn't exist.
+      if (repairedBefore.has(targetPath))
+        continue;
+
       // Only the packages installed in this node_modules folder: a workspace's own binaries live outside of it
       const segments = ppath.relative(nmPath, targetPath).split(ppath.sep);
       const nameLength = segments[0].startsWith(`@`) ? 2 : 1;
@@ -1639,14 +1652,16 @@ function syncPreinstallStateWithDisk(locationTree: LocationTree, binSymlinks: Bi
 
       const packageLocation = ppath.join(nmPath, ...segments.slice(0, nameLength) as Array<Filename>);
 
-      // Workspaces, portals and links made by hand are symlinks: what they point to isn't ours to write again
-      let isSymlink = false;
+      // Only a real folder in a real node_modules folder is ours to write again. Workspaces, portals and links made
+      // by hand are symlinks, and so can be the scope folder or node_modules itself: what's behind isn't ours.
+      let isOurFolder = false;
       try {
-        isSymlink = xfs.lstatSync(packageLocation).isSymbolicLink();
+        isOurFolder = xfs.lstatSync(packageLocation).isDirectory()
+          && xfs.realpathSync(packageLocation) === ppath.join(xfs.realpathSync(location), NODE_MODULES, ...segments.slice(0, nameLength) as Array<Filename>);
       } catch {}
 
-      if (!isSymlink) {
-        damagedLocations.add(packageLocation);
+      if (isOurFolder) {
+        miscUtils.getArrayWithDefault(damagedLocations, packageLocation).push(targetPath);
       }
     }
   }
@@ -1706,13 +1721,6 @@ function syncPreinstallStateWithDisk(locationTree: LocationTree, binSymlinks: Bi
       }
     } else {
       doesExistOnDisk = parentDiskEntries.has(entry);
-
-      if (doesExistOnDisk && damagedLocations.has(entryPath)) {
-        installProfile.count(`nm.sync.damagedPackages`);
-        doesExistOnDisk = false;
-        // The state file is written again, so that it's newer than the folders this install rewrites
-        installChangedByUser = true;
-      }
     }
 
     const node = parentNode.children.get(entry)!;
@@ -1752,7 +1760,7 @@ function syncPreinstallStateWithDisk(locationTree: LocationTree, binSymlinks: Bi
     }
   }
 
-  return {locationTree: refinedLocationTree, binSymlinks: refinedBinSymlinks, locatorLocations, installChangedByUser, somethingMissing, missingBinTarget};
+  return {locationTree: refinedLocationTree, binSymlinks: refinedBinSymlinks, locatorLocations, installChangedByUser, somethingMissing, missingBinTarget, damagedLocations};
 }
 
 function isLinkLocator(locatorKey: LocatorKey): boolean {
@@ -1889,7 +1897,7 @@ export async function isNodeModulesUpToDate(project: Project): Promise<boolean> 
   // Binaries are only linked where their targets exist, so an install would remove the links of the targets that
   // disappeared (and write the package again when it's one of ours that lost its file), and add those of the ones that
   // appeared since (e.g. workspace binaries built after the last install)
-  const {somethingMissing, missingBinTarget} = installProfile.spanSync(`nm.upToDate.syncWithDisk`, () => syncPreinstallStateWithDisk(preinstallState.locationTree, preinstallState.binSymlinks, preinstallState.mtimeMs, project));
+  const {somethingMissing, missingBinTarget} = installProfile.spanSync(`nm.upToDate.syncWithDisk`, () => syncPreinstallStateWithDisk(preinstallState.locationTree, preinstallState.binSymlinks, preinstallState.mtimeMs, project, {previouslyRepairedBinTargets: customData.repairedBinTargets}));
   if (somethingMissing || missingBinTarget)
     return false;
 
@@ -1954,6 +1962,9 @@ type PersistNodeModulesOptions = {
   loadManifest: LoadManifest;
   realLocatorChecksums: Map<LocatorHash, string | null>;
   missingBinTargets: Array<PortablePath>;
+  // The targets the previous install wrote packages again for, and (filled here) the ones this install does it for
+  previouslyRepairedBinTargets: Array<PortablePath>;
+  repairedBinTargets: Array<PortablePath>;
 };
 
 // The package map of the tree being installed, built only if its file turns out to need writing
@@ -1972,15 +1983,19 @@ async function persistNodeModules(preinstallState: InstallState, installState: N
   }
 }
 
-async function persistNodeModulesWith(materializer: Materializer | null, preinstallState: InstallState, installState: NodeModulesLocatorMap, packageMap: PackageMapSource, {baseFs, project, report, loadManifest, realLocatorChecksums, missingBinTargets}: PersistNodeModulesOptions) {
+async function persistNodeModulesWith(materializer: Materializer | null, preinstallState: InstallState, installState: NodeModulesLocatorMap, packageMap: PackageMapSource, {baseFs, project, report, loadManifest, realLocatorChecksums, missingBinTargets, previouslyRepairedBinTargets, repairedBinTargets}: PersistNodeModulesOptions) {
   const rootNmDirPath = ppath.join(project.cwd, NODE_MODULES);
 
   const {
     locationTree: prevLocationTree,
     binSymlinks: prevBinSymlinks,
     locatorLocations: prevLocatorLocations,
-    installChangedByUser,
-  } = installProfile.spanSync(`nm.persist.syncWithDisk`, () => syncPreinstallStateWithDisk(preinstallState.locationTree, preinstallState.binSymlinks, preinstallState.mtimeMs, project));
+    installChangedByUser: installChangedOnDisk,
+    damagedLocations,
+  } = installProfile.spanSync(`nm.persist.syncWithDisk`, () => syncPreinstallStateWithDisk(preinstallState.locationTree, preinstallState.binSymlinks, preinstallState.mtimeMs, project, {previouslyRepairedBinTargets}));
+
+  // Also when this install writes a damaged package again: the state file has to be newer than what it rewrites
+  let installChangedByUser = installChangedOnDisk;
 
   const locationTree = installProfile.spanSync(`nm.persist.buildLocationTree`, () => buildLocationTree(installState, {skipPrefix: project.cwd}));
 
@@ -2241,7 +2256,17 @@ async function persistNodeModulesWith(materializer: Materializer | null, preinst
           const srcDir = info.target;
           const dstDir = curLocation;
           const linkType = info.linkType;
-          if (areLocatorsEqual) {
+          if (areLocatorsEqual && linkType === LinkType.HARD && srcDir !== dstDir && damagedLocations.has(dstDir)) {
+            // The package is on disk without one of the files its binaries are linked to (see
+            // syncPreinstallStateWithDisk): its files are written again. Only its own files go; its node_modules
+            // folder, and the packages nested in it, stay as they are. It's no place to copy the package from.
+            installProfile.count(`nm.locations.damaged`);
+            await removeModuleDir(dstDir, {contentsOnly: true});
+            addList.push({srcDir, dstDir, linkType, realLocatorHash: getRealLocatorHash(node.locator!)});
+            project.storedBuildState.delete(structUtils.parseLocator(node.locator!).locatorHash);
+            repairedBinTargets.push(...damagedLocations.get(dstDir)!);
+            installChangedByUser = true;
+          } else if (areLocatorsEqual) {
             // Remember the first location for each locator which is already persisted and is not going to be updated
             if (!persistedLocations.has(srcDir)) {
               persistedLocations.set(srcDir, dstDir);

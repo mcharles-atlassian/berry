@@ -26,6 +26,7 @@ import {Worker}                        from 'worker_threads';
 export class Materializer {
   private readonly workers: Array<{worker: Worker, pending: Set<number>, error: Error | null}> = [];
   private readonly callbacks = new Map<number, {resolve: (done: boolean) => void, reject: (error: Error) => void}>();
+  private readonly refusals: Array<string> = [];
   private nextId = 0;
 
   /**
@@ -60,8 +61,17 @@ export class Materializer {
       const worker = new Worker(source, {eval: true, workerData: {profile: installProfile.enabled}});
       const slot: Materializer[`workers`][number] = {worker, pending: new Set(), error: null};
 
-      worker.on(`message`, ({id, done, error, profile}: MaterializerResponse) => {
+      worker.on(`message`, ({id, done, error, profile, refusal}: MaterializerResponse) => {
         slot.pending.delete(id);
+
+        // Shows in the install profile: a store that keeps refusing packages would otherwise only look slow
+        if (typeof refusal !== `undefined`) {
+          installProfile.count(`nm.worker.refusals`);
+          if (this.refusals.length < 20)
+            this.refusals.push(refusal);
+
+          installProfile.note(`nm.worker.refusals`, this.refusals);
+        }
 
         if (typeof profile !== `undefined`) {
           installProfile.addOps(`worker`, profile.ops);
@@ -253,6 +263,8 @@ type MaterializerResponse = {
   error?: {message: string, code?: string};
   // Only when the install is profiled: what the request did, and how long the worker spent on it
   profile?: {kind: string, elapsed: number, ops: Record<string, number>};
+  // Why the worker left the package to the main thread, when something went wrong
+  refusal?: string;
 };
 
 type StoreIndexEntry = {
@@ -607,8 +619,12 @@ function materializerWorker(parentPort: import('worker_threads').MessagePort, fs
 
           const relativePath = name.substring(root.length);
 
-          // The package's own node_modules folder is created, but left empty
+          // The package's own node_modules folder is created, but left empty. A file or a symlink of that name is
+          // for the zip layer to deal with.
           if (relativePath === `node_modules` || relativePath.startsWith(`node_modules/`)) {
+            if (relativePath === `node_modules` && !isDirectory)
+              return null;
+
             directories.add(`node_modules`);
             continue;
           }
@@ -665,6 +681,9 @@ function materializerWorker(parentPort: import('worker_threads').MessagePort, fs
   };
 
   const isSymlinkEntry = (entry: ZipEntry) => entry.isUnix && (entry.unixMode & 0o170000) === 0o120000;
+
+  // Why the last request left its package to the main thread, when it wasn't for an archive this code doesn't read
+  let refusal: string | null = null;
 
   // Writes the same tree as `writePackageFromArchive` in NodeModulesLinker does through the zip layer
   const extract = ({archivePath, prefix, dstDir}: {archivePath: string, prefix: string, dstDir: string}) => {
@@ -742,7 +761,11 @@ function materializerWorker(parentPort: import('worker_threads').MessagePort, fs
         let stats;
         try {
           stats = fs.statSync(contentPath);
-        } catch {}
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== `ENOENT`) {
+            throw error;
+          }
+        }
 
         let mtimeMs: number;
         if (typeof stats !== `undefined`) {
@@ -757,7 +780,19 @@ function materializerWorker(parentPort: import('worker_threads').MessagePort, fs
         } else {
           // The file is written where it belongs, and the store gets a link to it once it's complete. A file that's
           // already there is never opened: it could share its inode with the store.
-          fs.writeFileSync(dstPath, content, {flag: `wx`});
+          try {
+            fs.writeFileSync(dstPath, content, {flag: `wx`});
+          } catch (error) {
+            // A write that failed halfway leaves a file that nothing else would remove
+            if ((error as NodeJS.ErrnoException).code !== `EEXIST`) {
+              try {
+                fs.unlinkSync(dstPath);
+              } catch {}
+            }
+
+            throw error;
+          }
+
           createdFiles.push(dstPath);
           mtimeMs = Math.ceil(fs.statSync(dstPath).mtimeMs);
 
@@ -769,6 +804,9 @@ function materializerWorker(parentPort: import('worker_threads').MessagePort, fs
 
             // Another thread or process stored the same content in the meantime: every copy shares the store's inode
             fs.unlinkSync(dstPath);
+            if (!fs.readFileSync(contentPath).equals(content))
+              throw new Error(`Unexpected content in ${contentPath}`);
+
             fs.linkSync(contentPath, dstPath);
             mtimeMs = Math.ceil(fs.statSync(contentPath).mtimeMs);
           }
@@ -779,26 +817,31 @@ function materializerWorker(parentPort: import('worker_threads').MessagePort, fs
         if (mode !== 0o644)
           fs.chmodSync(dstPath, mode);
 
-        // The mode the zip layer reports, file type included
-        index.push([relativePath, {kind: `file`, mode: entry.isUnix ? entry.unixMode : 0o100644, digest, mtimeMs}]);
+        // The mode as the zip layer reports it: a regular file, with these permissions
+        index.push([relativePath, {kind: `file`, mode: 0o100000 | mode, digest, mtimeMs}]);
       }
 
-      // Written under another name first: an index is either absent or complete
-      const tmpPath = path.join(storePath, `${crypto.randomBytes(16).toString(`hex`)}.tmp`);
-      fs.writeFileSync(tmpPath, JSON.stringify(Object.fromEntries(index)));
-      try {
-        fs.rmSync(indexPath, {force: true});
-        fs.linkSync(tmpPath, indexPath);
-      } catch {
-        // Written by someone else in the meantime
-      } finally {
-        fs.unlinkSync(tmpPath);
+      // Written under another name, then moved into place: an index is either absent or complete. A package
+      // without files gets none, as on the main thread.
+      if (index.some(([, entry]) => entry.kind === `file`)) {
+        const tmpPath = path.join(storePath, `${crypto.randomBytes(16).toString(`hex`)}.tmp`);
+        try {
+          fs.writeFileSync(tmpPath, JSON.stringify(Object.fromEntries(index)));
+          fs.renameSync(tmpPath, indexPath);
+        } catch (error) {
+          try {
+            fs.unlinkSync(tmpPath);
+          } catch {}
+
+          throw error;
+        }
       }
 
       return true;
-    } catch {
+    } catch (error) {
       // Nothing is left in the destination; what went into the store is complete, and stays there
       undo(createdFiles, createdDirs);
+      refusal = `${(error as Error)?.message ?? error}`;
       return false;
     } finally {
       fs.closeSync(pkg.fd);
@@ -917,6 +960,11 @@ function materializerWorker(parentPort: import('worker_threads').MessagePort, fs
     if (workerData.profile) {
       response.profile = {kind: request.kind, elapsed: performance.now() - started, ops};
       ops = {};
+    }
+
+    if (refusal !== null) {
+      response.refusal = refusal;
+      refusal = null;
     }
 
     parentPort.postMessage(response);
