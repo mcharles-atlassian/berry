@@ -289,6 +289,16 @@ const buildPackageTree = (pnp: PnpApi, options: NodeModulesTreeOptions): {packag
 
   const nodes = new Map<string, HoisterTree>();
   const getNodeKey = (name: string, locator: PhysicalPackageLocator) => `${stringifyLocator(locator)}:${name}`;
+
+  // Where a package is relative to the project, which is asked for every package that depends on it
+  const relativeCwds = new Map<PackageInformation<NativePath>, PortablePath>();
+  const getRelativeCwd = (pkg: PackageInformation<NativePath>) => {
+    let relativeCwd = relativeCwds.get(pkg);
+    if (typeof relativeCwd === `undefined`)
+      relativeCwds.set(pkg, relativeCwd = ppath.relative(topPkgPortableLocation, npath.toPortablePath(pkg.packageLocation)) || PortablePath.dot);
+
+    return relativeCwd;
+  };
   const addPackageToTree = (name: string, pkg: PackageInformation<NativePath>, locator: PhysicalPackageLocator, parent: HoisterTree, parentPkg: PackageInformation<NativePath>, parentDependencies: Map<string, DependencyTarget>, parentRelativeCwd: PortablePath, isHoistBorder: boolean) => {
     const nodeKey = getNodeKey(name, locator);
     let node = nodes.get(nodeKey);
@@ -341,6 +351,18 @@ const buildPackageTree = (pnp: PnpApi, options: NodeModulesTreeOptions): {packag
       dependencyBorders.add(node.name);
     }
 
+    const isSelfReference = pkg === parentPkg && pkg.linkType === LinkType.SOFT;
+    const isDependencyOfParent = !isSelfReference || (!isExternalSoftLinkPackage && (!options.selfReferencesByCwd || options.selfReferencesByCwd.get(parentRelativeCwd)));
+
+    // A package is only expanded the first time it's met; all that's left to do for the other packages that depend
+    // on it is to record that they do
+    if (isSeen) {
+      if (isDependencyOfParent)
+        parent.dependencies.add(node);
+
+      return;
+    }
+
     const allDependencies = new Map(pkg.packageDependencies);
 
     if (options.project) {
@@ -367,12 +389,12 @@ const buildPackageTree = (pnp: PnpApi, options: NodeModulesTreeOptions): {packag
       }
     }
 
-    if (pkg !== parentPkg || pkg.linkType !== LinkType.SOFT || (!isExternalSoftLinkPackage && (!options.selfReferencesByCwd || options.selfReferencesByCwd.get(parentRelativeCwd))))
+    if (isDependencyOfParent)
       parent.dependencies.add(node);
 
     const isWorkspaceDependency = locator !== topLocator && pkg.linkType === LinkType.SOFT && !locator.name.endsWith(WORKSPACE_NAME_SUFFIX) && !isExternalSoftLinkPackage;
 
-    if (!isSeen && !isWorkspaceDependency) {
+    if (!isWorkspaceDependency) {
       const siblingPortalDependencyMap = new Map<string, {target: DependencyTarget, portal: PhysicalPackageLocator}>();
       for (const [depName, referencish] of allDependencies) {
         if (referencish !== null) {
@@ -430,7 +452,7 @@ const buildPackageTree = (pnp: PnpApi, options: NodeModulesTreeOptions): {packag
           }
 
           const parentHoistingLimits = options.hoistingLimitsByCwd?.get(parentRelativeCwd);
-          const relativeDepCwd = isExternalSoftLinkDep ? parentRelativeCwd : ppath.relative(topPkgPortableLocation, npath.toPortablePath(depPkg.packageLocation)) || PortablePath.dot;
+          const relativeDepCwd = isExternalSoftLinkDep ? parentRelativeCwd : getRelativeCwd(depPkg);
           const depHoistingLimits = options.hoistingLimitsByCwd?.get(relativeDepCwd);
           const isHoistBorder = parentHoistingLimits === NodeModulesHoistingLimits.DEPENDENCIES
             || depHoistingLimits === NodeModulesHoistingLimits.DEPENDENCIES
