@@ -694,10 +694,12 @@ async function getPackageChecksum(pkg: Package, fetchResult: FetchResult, projec
 }
 
 async function extractCustomPackageData(pkg: Package, fetchResult: FetchResult, {project, packageChecksum, packageDataCache}: {project: Project, packageChecksum: string | null, packageDataCache: PackageDataCache}) {
-  // Workspaces aren't cached (their manifest can change between installs), but the project already loaded them
+  // Workspaces aren't cached (their manifest can change between installs), but the project already loaded them.
+  // Whether they have a binding.gyp is never looked at (the core builds workspaces, from their scripts only), so
+  // there's no need to check the disk for one in every workspace on every install
   const workspace = project.tryWorkspaceByLocator(pkg);
   if (workspace !== null)
-    return makeCustomPackageData(workspace.manifest, jsInstallUtils.hasBindingGyp(fetchResult));
+    return makeCustomPackageData(workspace.manifest, false);
 
   // An archive always holds the same manifest, so what was read from it once (by any install, of any project) is
   // remembered by checksum. Without this, an install that starts without an install state (a new clone or worktree,
