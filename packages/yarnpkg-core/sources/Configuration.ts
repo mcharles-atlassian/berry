@@ -22,6 +22,7 @@ import {VirtualResolver}                                                        
 import {WorkspaceFetcher}                                                                                        from './WorkspaceFetcher';
 import {WorkspaceResolver}                                                                                       from './WorkspaceResolver';
 import * as configUtils                                                                                          from './configUtils';
+import * as diagUtils                                                                                            from './diagUtils';
 import * as folderUtils                                                                                          from './folderUtils';
 import * as formatUtils                                                                                          from './formatUtils';
 import * as hashUtils                                                                                            from './hashUtils';
@@ -1186,7 +1187,11 @@ export class Configuration {
    * way around).
    */
 
-  static async find(startingCwd: PortablePath, pluginConfiguration: PluginConfiguration | null, {strict = true, usePathCheck = null, useRc = true}: FindProjectOptions = {}) {
+  static async find(startingCwd: PortablePath, pluginConfiguration: PluginConfiguration | null, opts: FindProjectOptions = {}) {
+    return await diagUtils.span(`Configuration.find`, () => Configuration.findImpl(startingCwd, pluginConfiguration, opts));
+  }
+
+  private static async findImpl(startingCwd: PortablePath, pluginConfiguration: PluginConfiguration | null, {strict = true, usePathCheck = null, useRc = true}: FindProjectOptions = {}) {
     const environmentSettings = getEnvironmentSettings();
     delete environmentSettings.rcFilename;
 
@@ -2040,7 +2045,9 @@ export class Configuration {
   }
 
   async triggerHook<U extends Array<any>, V, HooksDefinition = Hooks>(get: (hooks: HooksDefinition) => ((...args: U) => V) | undefined, ...args: U): Promise<void> {
-    for (const plugin of this.plugins.values()) {
+    const hookName = diagUtils.enabled ? diagUtils.hookName(get) : null;
+
+    for (const [pluginName, plugin] of this.plugins) {
       const hooks = plugin.hooks as HooksDefinition;
       if (!hooks)
         continue;
@@ -2049,7 +2056,15 @@ export class Configuration {
       if (!hook)
         continue;
 
-      await hook(...args);
+      if (hookName === null) {
+        await hook(...args);
+      } else {
+        const start = diagUtils.timeStart();
+        const result = hook(...args);
+        diagUtils.timeEnd(`hook.sync.${hookName}.${pluginName}`, start);
+        await result;
+        diagUtils.timeEnd(`hook.async.${hookName}.${pluginName}`, start);
+      }
     }
   }
 
@@ -2062,7 +2077,9 @@ export class Configuration {
   async reduceHook<U extends Array<any>, V, HooksDefinition = Hooks>(get: (hooks: HooksDefinition) => ((reduced: V, ...args: U) => Promise<V>) | undefined, initialValue: V, ...args: U): Promise<V> {
     let value = initialValue;
 
-    for (const plugin of this.plugins.values()) {
+    const hookName = diagUtils.enabled ? diagUtils.hookName(get) : null;
+
+    for (const [pluginName, plugin] of this.plugins) {
       const hooks = plugin.hooks as HooksDefinition;
       if (!hooks)
         continue;
@@ -2071,7 +2088,15 @@ export class Configuration {
       if (!hook)
         continue;
 
-      value = await hook(value, ...args);
+      if (hookName === null) {
+        value = await hook(value, ...args);
+      } else {
+        const start = diagUtils.timeStart();
+        const result = hook(value, ...args);
+        diagUtils.timeEnd(`hook.sync.${hookName}.${pluginName}`, start);
+        value = await result;
+        diagUtils.timeEnd(`hook.async.${hookName}.${pluginName}`, start);
+      }
     }
 
     return value;
@@ -2086,6 +2111,8 @@ export class Configuration {
       const hook = get(hooks);
       if (!hook)
         continue;
+
+      diagUtils.count(`hook.first.calls`);
 
       const ret = await hook(...args);
       if (typeof ret !== `undefined`) {

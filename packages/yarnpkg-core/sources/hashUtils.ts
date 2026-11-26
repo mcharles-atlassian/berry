@@ -2,7 +2,11 @@ import {PortablePath, xfs, npath, FakeFS, ppath} from '@yarnpkg/fslib';
 import {createHash, BinaryLike, webcrypto}       from 'crypto';
 import fastGlob                                  from 'fast-glob';
 
+import * as diagUtils                            from './diagUtils';
+
 export function makeHash<T extends string = string>(...args: Array<BinaryLike | null>): T {
+  diagUtils.count(`makeHash.calls`);
+
   const hash = createHash(`sha512`);
 
   let acc = ``;

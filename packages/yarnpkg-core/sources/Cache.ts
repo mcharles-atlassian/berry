@@ -9,6 +9,7 @@ import {Configuration}                                           from './Configu
 import {MessageName}                                             from './MessageName';
 import {RefCountedCache, RefCountedCacheEntry}                   from './RefCountedCache';
 import {ReportError}                                             from './Report';
+import * as diagUtils                                            from './diagUtils';
 import * as hashUtils                                            from './hashUtils';
 import * as miscUtils                                            from './miscUtils';
 import * as structUtils                                          from './structUtils';
@@ -85,7 +86,7 @@ export class Cache {
 
   static async find(configuration: Configuration, {immutable, check}: {immutable?: boolean, check?: boolean} = {}) {
     const cache = new Cache(configuration.get(`cacheFolder`), {configuration, immutable, check});
-    await cache.setup();
+    await diagUtils.span(`Cache.setup`, () => cache.setup());
 
     return cache;
   }
