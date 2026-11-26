@@ -17,10 +17,16 @@ while (defined(my $src = <STDIN>) && defined(my $dst = <STDIN>)) {
   print $ok ? (@s && @d && $s[1] != $d[1] ? 0 : -1) : ($errno || -1), "\\n";
 }`;
 
-// 462 is clonefileat in xnu's bsd/kern/syscalls.master
-export function startDirCloner({perl = `/usr/bin/perl` as NativePath, syscall = 462} = {}) {
+type CloneHelper = {
+  // Requests sent to the helper that it hasn't answered yet
+  pending: Array<{src: NativePath, dst: NativePath, resolve: () => void, reject: (error: Error) => void}>;
+  clone: CloneDir;
+  close: () => void;
+};
+
+function startCloneHelper(perl: NativePath, syscall: number): CloneHelper {
   const child = spawn(perl, [`-e`, getCloneScript(syscall)], {stdio: [`pipe`, `pipe`, `ignore`]});
-  const pending: Array<{src: NativePath, dst: NativePath, resolve: () => void, reject: (error: Error) => void}> = [];
+  const pending: CloneHelper[`pending`] = [];
   let failure: Error | null = null;
 
   const failAll = (error: Error) => {
@@ -47,12 +53,50 @@ export function startDirCloner({perl = `/usr/bin/perl` as NativePath, syscall = 
 
   const clone: CloneDir = (src, dst) => failure !== null
     ? Promise.reject(failure)
-    : installProfile.time(`nm.clonefile`, () => new Promise((resolve, reject) => {
+    : new Promise((resolve, reject) => {
       pending.push({src, dst, resolve, reject});
       child.stdin.write(`${src}\0${dst}\0`);
-    }));
+    });
 
-  return {clone, close: () => child.stdin.end()};
+  return {pending, clone, close: () => child.stdin.end()};
+}
+
+// A helper makes one clonefile call at a time, and cloning a package takes the kernel a time proportional to its
+// number of files; several helpers let packages be cloned in parallel. More are started as the requests pile up.
+const getDefaultHelperCount = () => {
+  const override = Number(process.env.AFM_YARN_DIR_CLONE_HELPERS);
+  return Number.isInteger(override) && override > 0 ? override : DEFAULT_DIR_CLONE_HELPERS;
+};
+
+const DEFAULT_DIR_CLONE_HELPERS = 1;
+
+// 462 is clonefileat in xnu's bsd/kern/syscalls.master
+export function startDirCloner({perl = `/usr/bin/perl` as NativePath, syscall = 462, helperCount = getDefaultHelperCount()} = {}) {
+  const helpers: Array<CloneHelper> = [];
+
+  const clone: CloneDir = (src, dst) => installProfile.time(`nm.clonefile`, () => {
+    let helper: CloneHelper | null = null;
+    for (const candidate of helpers)
+      if (helper === null || candidate.pending.length < helper.pending.length)
+        helper = candidate;
+
+    if (helper === null || (helper.pending.length > 0 && helpers.length < helperCount)) {
+      helper = startCloneHelper(perl, syscall);
+      helpers.push(helper);
+    }
+
+    return helper.clone(src, dst);
+  });
+
+  return {
+    clone,
+    close: () => {
+      installProfile.count(`nm.clonefile.helpers`, helpers.length);
+      for (const helper of helpers) {
+        helper.close();
+      }
+    },
+  };
 }
 
 export const getDirCloneSlot = (store: PortablePath, packageChecksum: string) =>
@@ -76,8 +120,8 @@ export async function ensureDirCloneSlot(slot: PortablePath, populate: (dir: Por
   }
 }
 
-export async function cloneDirInto(clone: CloneDir, slot: PortablePath, dstDir: PortablePath) {
-  await xfs.mkdirPromise(ppath.dirname(dstDir), {recursive: true});
+export async function cloneDirInto(clone: CloneDir, slot: PortablePath, dstDir: PortablePath, ensureDir: (dir: PortablePath) => Promise<unknown> = dir => xfs.mkdirPromise(dir, {recursive: true})) {
+  await ensureDir(ppath.dirname(dstDir));
 
   try {
     await clone(npath.fromPortablePath(slot), npath.fromPortablePath(dstDir));

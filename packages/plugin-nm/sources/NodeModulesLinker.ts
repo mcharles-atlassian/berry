@@ -1858,6 +1858,17 @@ async function persistNodeModulesWith(materializer: Materializer | null, preinst
 
   const concurrency = materializer !== null ? materializer.size * 4 : CONCURRENT_OPERATION_LIMIT;
 
+  // Thousands of packages share the same parent folder (node_modules, or a scope folder), which only needs to be
+  // created once
+  const parentDirs = new Map<PortablePath, Promise<unknown>>();
+  const ensureParentDir = (dir: PortablePath) => {
+    let promise = parentDirs.get(dir);
+    if (typeof promise === `undefined`)
+      parentDirs.set(dir, promise = xfs.mkdirPromise(dir, {recursive: true}));
+
+    return promise;
+  };
+
   const removeModuleDir = async (dir: PortablePath, options: {contentsOnly: boolean, isWorkspaceDir?: boolean}) => {
     if (materializer === null) {
       await removeDir(dir, options);
@@ -1886,13 +1897,13 @@ async function persistNodeModulesWith(materializer: Materializer | null, preinst
       try {
         if (linkType === LinkType.SOFT) {
           installProfile.count(`nm.add.softLinks`);
-          await xfs.mkdirPromise(ppath.dirname(dstDir), {recursive: true});
+          await ensureParentDir(ppath.dirname(dstDir));
           await symlinkPromise(ppath.resolve(srcDir), dstDir, windowsLinkType);
         } else {
           const cloned = packageChecksum !== null && await tryDirClone(dstDir, async cloner => {
             const slot = getDirCloneSlot(getDirCloneStore(project.configuration), packageChecksum);
             await ensureDirCloneSlot(slot, tmpSlot => copyPromise(tmpSlot, srcDir, {baseFs, globalHardlinksStore: null, nmMode: {value: NodeModulesMode.CLASSIC}, windowsLinkType, packageChecksum: null, materializer}));
-            await cloneDirInto(cloner.clone, slot, dstDir);
+            await cloneDirInto(cloner.clone, slot, dstDir, ensureParentDir);
             dirCloneSlots.set(srcDir, slot);
           });
 
@@ -1919,7 +1930,7 @@ async function persistNodeModulesWith(materializer: Materializer | null, preinst
   const cloneModule = async (srcDir: PortablePath, dstDir: PortablePath, options: {nmMode: {value: NodeModulesMode}, innerLoop?: boolean, dirCloneSlot?: PortablePath}) => {
     const promise: Promise<any> = (async () => {
       const {dirCloneSlot} = options;
-      if (dirCloneSlot !== undefined && await tryDirClone(dstDir, cloner => cloneDirInto(cloner.clone, dirCloneSlot, dstDir))) {
+      if (dirCloneSlot !== undefined && await tryDirClone(dstDir, cloner => cloneDirInto(cloner.clone, dirCloneSlot, dstDir, ensureParentDir))) {
         installProfile.count(`nm.duplicates.dirCloned`);
         progress.tick();
         return;
@@ -2287,6 +2298,13 @@ async function persistBinSymlinks(previousBinSymlinks: BinSymlinkMap, binSymlink
         await xfs.removePromise(symlinkPath);
         await symlinkPromise(target, symlinkPath, windowsLinkType);
         if (ppath.contains(projectCwd, await xfs.realpathPromise(target)) !== null) {
+          // Most binaries are already executable in their archive. The copies of a package are clones of the same
+          // extracted folder, so if this one doesn't need the mode change, none of them does
+          if (packageCopies !== null && ((await xfs.statPromise(target)).mode & 0o777) === 0o755) {
+            installProfile.count(`nm.bins.alreadyExecutable`);
+            continue;
+          }
+
           await xfs.chmodPromise(target, 0o755);
           if (packageCopies !== null && target.split(ppath.sep).includes(NODE_MODULES)) {
             // Cloned copies don't share inodes like hardlinked ones, so the mode has to reach each copy explicitly
