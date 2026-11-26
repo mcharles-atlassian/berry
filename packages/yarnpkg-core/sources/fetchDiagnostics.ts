@@ -1,6 +1,6 @@
 import fs                                 from 'fs';
 import path                               from 'path';
-import {monitorEventLoopDelay, performance} from 'perf_hooks';
+import {monitorEventLoopDelay, performance, PerformanceObserver, constants} from 'perf_hooks';
 
 /**
  * Opt-in tracing of the fetch step (and of the cache checks other steps do).
@@ -152,8 +152,28 @@ export async function phase<T>(name: string, fn: () => Promise<T>): Promise<T> {
   }
 }
 
+// Garbage collections pause the main thread, which is what the fetch step runs on
+const gcObserver = enabled
+  ? new PerformanceObserver(list => {
+    recordGarbageCollections(list.getEntries());
+  })
+  : null;
+
+function recordGarbageCollections(entries: Array<PerformanceEntry>) {
+  for (const entry of entries) {
+    const kind = (entry as any).detail?.kind;
+    const name = kind === constants.NODE_PERFORMANCE_GC_MINOR ? `minor` : kind === constants.NODE_PERFORMANCE_GC_MAJOR ? `major` : kind === constants.NODE_PERFORMANCE_GC_INCREMENTAL ? `incremental` : `other`;
+
+    record(`gc.${name}`, entry.startTime, entry.startTime + entry.duration);
+  }
+}
+
+gcObserver?.observe({entryTypes: [`gc`]});
+
 if (enabled) {
   process.on(`exit`, () => {
+    recordGarbageCollections(gcObserver?.takeRecords() ?? []);
+
     const round = (value: number) => Math.round(value * 1000) / 1000;
 
     try {
