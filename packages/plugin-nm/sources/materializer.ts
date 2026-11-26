@@ -13,6 +13,7 @@ import {Worker}                        from 'worker_threads';
  * It only handles the cases that need nothing but the filesystem:
  *
  * - linking a package from the global hardlinks store, following its index;
+ * - writing a package straight from its archive, when it's a plain zip file;
  * - writing a package whose files the main thread read from its archive;
  * - cloning a package that was already written somewhere else in node_modules;
  * - removing a package from node_modules.
@@ -48,7 +49,7 @@ export class Materializer {
 
   // The workers are only started once there's something for them to do
   private startWorkers() {
-    const source = `(${materializerWorker.toString()})(require('worker_threads').parentPort, require('fs'), require('path'), require('worker_threads').workerData)`;
+    const source = `(${materializerWorker.toString()})(require('worker_threads').parentPort, require('fs'), require('path'), require('zlib'), require('worker_threads').workerData)`;
 
     for (let t = 0; t < this.size; ++t) {
       const worker = new Worker(source, {eval: true, workerData: {profile: installProfile.enabled}});
@@ -102,6 +103,18 @@ export class Materializer {
    */
   linkFromStore(opts: {dstDir: NativePath, indexPath: NativePath, storePath: NativePath, mtimeAccuracy: number}) {
     return this.run({kind: `store`, ...opts});
+  }
+
+  /**
+   * Writes a package straight from its archive: the worker reads the zip
+   * file itself, so neither the reads, the decompression nor the writes go
+   * through the main thread. Resolves to `false`, without having written
+   * anything, if the archive isn't one the worker can read (zip64, encrypted,
+   * names that would need normalizing, ...); the caller then reads it through
+   * the regular zip layer, and uses `write`.
+   */
+  extractFromArchive(opts: {archivePath: NativePath, prefix: string, dstDir: NativePath}) {
+    return this.run({kind: `extract`, ...opts});
   }
 
   /**
@@ -180,6 +193,12 @@ export type MaterializerWriteEntry = {
 };
 
 type MaterializerRequestData = {
+  kind: `extract`;
+  archivePath: NativePath;
+  // The package folder inside the archive (`node_modules/<name>`)
+  prefix: string;
+  dstDir: NativePath;
+} | {
   kind: `store`;
   dstDir: NativePath;
   indexPath: NativePath;
@@ -224,7 +243,7 @@ type StoreIndexEntry = {
 };
 
 // Runs in the worker threads, from its source: it must not reference anything but its parameters
-function materializerWorker(parentPort: import('worker_threads').MessagePort, fs: typeof import('fs'), path: typeof import('path'), workerData: {profile: boolean}) {
+function materializerWorker(parentPort: import('worker_threads').MessagePort, fs: typeof import('fs'), path: typeof import('path'), zlib: typeof import('zlib'), workerData: {profile: boolean}) {
   // When the install is profiled, every filesystem call the worker makes is counted, and sent back with the response
   let ops: Record<string, number> = {};
   if (workerData.profile) {
@@ -340,6 +359,254 @@ function materializerWorker(parentPort: import('worker_threads').MessagePort, fs
     return true;
   };
 
+  type ZipEntry = {
+    name: string;
+    isUnix: boolean;
+    unixMode: number;
+    compressionMethod: number;
+    compressedSize: number;
+    size: number;
+    localHeaderOffset: number;
+  };
+
+  // Archives are read whole when they're small enough, which saves two read calls per file
+  const WHOLE_ARCHIVE_LIMIT = 256 * 1024 * 1024;
+
+  // Same parsing as `JsZipImpl` in @yarnpkg/libzip, except that archives it would reject (or that this reader
+  // doesn't handle) yield null instead of an error: the main thread then deals with them
+  const readZipEntries = (read: (position: number, length: number) => Buffer, fileSize: number) => {
+    if (fileSize < 22)
+      return null;
+
+    // The end of central directory record is 22 bytes long when the archive has no comment
+    let eocd = read(fileSize - 22, 22);
+    let eocdOffset = 0;
+
+    if (eocd.readUInt32LE(0) !== 0x06054b50) {
+      const tailSize = Math.min(65557, fileSize);
+      eocd = read(fileSize - tailSize, tailSize);
+
+      eocdOffset = -1;
+      for (let t = eocd.length - 22; t >= 0; --t) {
+        if (eocd.readUInt32LE(t) === 0x06054b50) {
+          eocdOffset = t;
+          break;
+        }
+      }
+
+      if (eocdOffset === -1) {
+        return null;
+      }
+    }
+
+    const diskNumber = eocd.readUInt16LE(eocdOffset + 4);
+    const totalEntries = eocd.readUInt16LE(eocdOffset + 10);
+    const centralDirSize = eocd.readUInt32LE(eocdOffset + 12);
+    const centralDirOffset = eocd.readUInt32LE(eocdOffset + 16);
+
+    // Zip64 and multi-disk archives
+    if (diskNumber !== 0 || totalEntries === 0xffff || centralDirSize === 0xffffffff || centralDirOffset === 0xffffffff)
+      return null;
+
+    if (centralDirOffset + centralDirSize > fileSize || totalEntries > centralDirSize / 46)
+      return null;
+
+    const centralDir = read(centralDirOffset, centralDirSize);
+    const entries: Array<ZipEntry> = [];
+
+    let offset = 0;
+    for (let t = 0; t < totalEntries; ++t) {
+      if (offset + 46 > centralDir.length || centralDir.readUInt32LE(offset) !== 0x02014b50)
+        return null;
+
+      const flags = centralDir.readUInt16LE(offset + 8);
+      const compressionMethod = centralDir.readUInt16LE(offset + 10);
+      const compressedSize = centralDir.readUInt32LE(offset + 20);
+      const size = centralDir.readUInt32LE(offset + 24);
+      const nameLength = centralDir.readUInt16LE(offset + 28);
+      const extraLength = centralDir.readUInt16LE(offset + 30);
+      const commentLength = centralDir.readUInt16LE(offset + 32);
+      const externalAttributes = centralDir.readUInt32LE(offset + 38);
+      const localHeaderOffset = centralDir.readUInt32LE(offset + 42);
+
+      // Encrypted entries, compression methods other than store and deflate, zip64 sizes
+      if ((flags & 0x0001) !== 0 || (compressionMethod !== 0 && compressionMethod !== 8))
+        return null;
+      if (compressedSize === 0xffffffff || size === 0xffffffff || localHeaderOffset === 0xffffffff)
+        return null;
+
+      const nameStart = offset + 46;
+      const nameEnd = nameStart + nameLength;
+      if (nameEnd > centralDir.length)
+        return null;
+
+      // Names are only decoded as UTF-8; anything that isn't plain ASCII must be flagged as such
+      if ((flags & 0x0800) === 0) {
+        for (let u = nameStart; u < nameEnd; ++u) {
+          if (centralDir[u] >= 0x80) {
+            return null;
+          }
+        }
+      }
+
+      const name = centralDir.toString(`utf8`, nameStart, nameEnd);
+      if (name.includes(`\0`))
+        return null;
+
+      entries.push({
+        name,
+        isUnix: centralDir.readUInt16LE(offset + 4) >>> 8 === 3,
+        unixMode: externalAttributes >>> 16,
+        compressionMethod,
+        compressedSize,
+        size,
+        localHeaderOffset,
+      });
+
+      offset = nameEnd + extraLength + commentLength;
+    }
+
+    if (offset !== centralDir.length)
+      return null;
+
+    return entries;
+  };
+
+  // Writes the same tree as `writePackageFromArchive` in NodeModulesLinker does through the zip layer
+  const extract = ({archivePath, prefix, dstDir}: {archivePath: string, prefix: string, dstDir: string}) => {
+    const fd = fs.openSync(archivePath, `r`);
+    try {
+      const fileSize = fs.fstatSync(fd).size;
+
+      let archive: Buffer | null = null;
+      if (fileSize <= WHOLE_ARCHIVE_LIMIT) {
+        archive = Buffer.allocUnsafe(fileSize);
+        if (fs.readSync(fd, archive, 0, fileSize, 0) !== fileSize) {
+          return false;
+        }
+      }
+
+      const read = (position: number, length: number) => {
+        if (position < 0 || position + length > fileSize)
+          throw new Error(`Invalid zip archive (${archivePath})`);
+
+        if (archive !== null)
+          return archive.subarray(position, position + length);
+
+        const buffer = Buffer.allocUnsafe(length);
+        if (fs.readSync(fd, buffer, 0, length, position) !== length)
+          throw new Error(`Invalid zip archive (${archivePath})`);
+
+        return buffer;
+      };
+
+      const zipEntries = readZipEntries(read, fileSize);
+      if (zipEntries === null)
+        return false;
+
+      // Same view of the archive as the zip layer builds: every parent of an entry is a folder, and of two entries
+      // of the same name the last one wins
+      const root = `${prefix}/`;
+      const directories = new Set<string>();
+      const files = new Map<string, ZipEntry>();
+
+      const addParents = (relativePath: string) => {
+        for (let idx = relativePath.lastIndexOf(`/`); idx !== -1; idx = relativePath.lastIndexOf(`/`, idx - 1)) {
+          const parent = relativePath.substring(0, idx);
+          if (directories.has(parent))
+            break;
+
+          directories.add(parent);
+        }
+      };
+
+      let found = false;
+      for (const entry of zipEntries) {
+        const isDirectory = entry.name.endsWith(`/`);
+        const name = isDirectory ? entry.name.slice(0, -1) : entry.name;
+
+        // Names the zip layer would have to normalize; none of the archives Yarn generates has any
+        if (name.startsWith(`/`) || name.includes(`\\`) || name.split(`/`).some(segment => segment === `` || segment === `.` || segment === `..`))
+          return false;
+
+        if (name === prefix) {
+          found = true;
+          continue;
+        }
+
+        if (!name.startsWith(root))
+          continue;
+
+        found = true;
+
+        const relativePath = name.substring(root.length);
+
+        // The package's own node_modules folder is created, but left empty
+        if (relativePath === `node_modules` || relativePath.startsWith(`node_modules/`)) {
+          directories.add(`node_modules`);
+          continue;
+        }
+
+        addParents(relativePath);
+
+        if (isDirectory) {
+          directories.add(relativePath);
+          files.delete(relativePath);
+        } else {
+          files.set(relativePath, entry);
+        }
+      }
+
+      if (!found)
+        return false;
+
+      // An entry that's both a file and a folder is a folder for the zip layer; leave those to it
+      for (const relativePath of files.keys())
+        if (directories.has(relativePath))
+          return false;
+
+      fs.mkdirSync(dstDir, {recursive: true});
+
+      for (const relativePath of [...directories].sort())
+        fs.mkdirSync(path.join(dstDir, relativePath), {recursive: true});
+
+      for (const [relativePath, entry] of files) {
+        const header = read(entry.localHeaderOffset, 30);
+        if (header.readUInt32LE(0) !== 0x04034b50)
+          throw new Error(`Invalid zip archive (${archivePath})`);
+
+        const dataOffset = entry.localHeaderOffset + 30 + header.readUInt16LE(26) + header.readUInt16LE(28);
+        const data = read(dataOffset, entry.compressedSize);
+
+        const content = entry.compressionMethod === 0
+          ? data
+          : zlib.inflateRawSync(data, {chunkSize: Math.min(Math.max(entry.size, 64), 64 * 1024 * 1024)});
+
+        if (content.length !== entry.size)
+          throw new Error(`Invalid zip archive (${archivePath}): ${entry.name} is ${content.length} bytes long instead of ${entry.size}`);
+
+        const dstPath = path.join(dstDir, relativePath);
+
+        if (entry.isUnix && (entry.unixMode & 0o170000) === 0o120000) {
+          const dstDirname = path.dirname(dstPath);
+          fs.symlinkSync(path.relative(dstDirname, path.resolve(dstDirname, content.toString())), dstPath);
+        } else {
+          fs.writeFileSync(dstPath, content);
+
+          // Files have rw-r--r-- permissions by default
+          const mode = (entry.isUnix ? entry.unixMode : 0o644) & 0o777;
+          if (mode !== 0o644) {
+            fs.chmodSync(dstPath, mode);
+          }
+        }
+      }
+
+      return true;
+    } finally {
+      fs.closeSync(fd);
+    }
+  };
+
   // Mirrors the end of `copyPromise` in NodeModulesLinker
   const write = (dstDir: string, entries: Array<MaterializerWriteEntry>) => {
     fs.mkdirSync(dstDir, {recursive: true});
@@ -429,7 +696,9 @@ function materializerWorker(parentPort: import('worker_threads').MessagePort, fs
 
     let response: MaterializerResponse;
     try {
-      if (request.kind === `store`) {
+      if (request.kind === `extract`) {
+        response = {id: request.id, done: extract(request)};
+      } else if (request.kind === `store`) {
         response = {id: request.id, done: linkFromStore(request)};
       } else if (request.kind === `write`) {
         write(request.dstDir, request.entries);

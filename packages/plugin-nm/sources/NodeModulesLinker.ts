@@ -6,7 +6,7 @@ import {LocatorHash, Descriptor, DependencyMeta, Configuration}             from
 import {MessageName, Project, FetchResult, Installer}                       from '@yarnpkg/core';
 import {PortablePath, npath, ppath, Filename}                               from '@yarnpkg/fslib';
 import {VirtualFS, xfs, FakeFS, NativePath}                                 from '@yarnpkg/fslib';
-import {ZipOpenFS}                                                          from '@yarnpkg/libzip';
+import {ZipOpenFS, getArchivePart}                                          from '@yarnpkg/libzip';
 import {buildNodeModulesTree, buildPackageMap}                              from '@yarnpkg/nm';
 import {NodeModulesLocatorMap, buildLocatorMap, NodeModulesHoistingLimits}  from '@yarnpkg/nm';
 import {parseSyml}                                                          from '@yarnpkg/parsers';
@@ -1200,8 +1200,25 @@ const copyPromise = async (dstDir: PortablePath, srcDir: PortablePath, {baseFs, 
     }
   }
 
-  // Other packages are read from their archive on the main thread, and written from the worker threads
   if (materializer !== null && nmMode.value !== NodeModulesMode.HARDLINKS_GLOBAL) {
+    // Packages that live in a plain zip archive are read, decompressed and written by the worker threads
+    const archivePath = getArchivePart(srcDir, `.zip`);
+    // The package folder inside the archive (source paths come with a trailing slash)
+    const prefix = archivePath !== null ? srcDir.substring(archivePath.length).replace(/^\/+|\/+$/g, ``) : ``;
+    if (archivePath !== null && prefix !== ``) {
+      const done = await installProfile.time(`nm.copy.extractedByWorker`, () => materializer.extractFromArchive({
+        archivePath: npath.fromPortablePath(archivePath),
+        prefix,
+        dstDir: npath.fromPortablePath(dstDir),
+      }));
+
+      if (done) {
+        installProfile.count(`nm.copy.extractedByWorker`);
+        return;
+      }
+    }
+
+    // Other packages are read from their archive on the main thread, and written from the worker threads
     installProfile.count(`nm.copy.writtenFromArchive`);
     await installProfile.time(`nm.copy.fromArchive`, () => writePackageFromArchive(materializer, dstDir, srcDir, {baseFs}));
     return;
@@ -1659,7 +1676,7 @@ async function persistNodeModulesWith(materializer: Materializer | null, preinst
         } else {
           const cloned = packageChecksum !== null && await tryDirClone(dstDir, async cloner => {
             const slot = getDirCloneSlot(getDirCloneStore(project.configuration), packageChecksum);
-            await ensureDirCloneSlot(slot, tmpSlot => copyPromise(tmpSlot, srcDir, {baseFs, globalHardlinksStore: null, nmMode: {value: NodeModulesMode.CLASSIC}, windowsLinkType, packageChecksum: null, materializer: null}));
+            await ensureDirCloneSlot(slot, tmpSlot => copyPromise(tmpSlot, srcDir, {baseFs, globalHardlinksStore: null, nmMode: {value: NodeModulesMode.CLASSIC}, windowsLinkType, packageChecksum: null, materializer}));
             await cloneDirInto(cloner.clone, slot, dstDir);
             dirCloneSlots.set(srcDir, slot);
           });
