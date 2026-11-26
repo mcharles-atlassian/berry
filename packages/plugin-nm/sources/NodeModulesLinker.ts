@@ -1730,18 +1730,28 @@ async function createBinSymlinkMap(installState: NodeModulesLocatorMap, location
   return binSymlinks;
 }
 
+// The same locators are compared once per location they're installed at, in both the previous and the new tree;
+// parsing them (and hashing their devirtualized form) once each is enough
+const realLocatorHashes = new Map<LocatorKey, LocatorHash>();
+
+const getRealLocatorHash = (locatorKey: LocatorKey) => {
+  let realLocatorHash = realLocatorHashes.get(locatorKey);
+  if (typeof realLocatorHash === `undefined`) {
+    let locator = structUtils.parseLocator(locatorKey);
+    if (structUtils.isVirtualLocator(locator))
+      locator = structUtils.devirtualizeLocator(locator);
+
+    realLocatorHashes.set(locatorKey, realLocatorHash = locator.locatorHash);
+  }
+
+  return realLocatorHash;
+};
+
 const areRealLocatorsEqual = (locatorKey1?: LocatorKey, locatorKey2?: LocatorKey) => {
   if (!locatorKey1 || !locatorKey2)
     return locatorKey1 === locatorKey2;
 
-  let locator1 = structUtils.parseLocator(locatorKey1);
-  if (structUtils.isVirtualLocator(locator1))
-    locator1 = structUtils.devirtualizeLocator(locator1);
-  let locator2 = structUtils.parseLocator(locatorKey2);
-  if (structUtils.isVirtualLocator(locator2))
-    locator2 = structUtils.devirtualizeLocator(locator2);
-
-  return structUtils.areLocatorsEqual(locator1, locator2);
+  return locatorKey1 === locatorKey2 || getRealLocatorHash(locatorKey1) === getRealLocatorHash(locatorKey2);
 };
 
 /**
@@ -2130,10 +2140,7 @@ async function persistNodeModulesWith(materializer: Materializer | null, preinst
               persistedLocations.set(srcDir, dstDir);
             }
           } else if (srcDir !== dstDir) {
-            let realLocator = structUtils.parseLocator(node.locator!);
-            if (structUtils.isVirtualLocator(realLocator))
-              realLocator = structUtils.devirtualizeLocator(realLocator);
-            addList.push({srcDir, dstDir, linkType, realLocatorHash: realLocator.locatorHash});
+            addList.push({srcDir, dstDir, linkType, realLocatorHash: getRealLocatorHash(node.locator!)});
           }
         }
       }
@@ -2152,10 +2159,7 @@ async function persistNodeModulesWith(materializer: Materializer | null, preinst
       let curLocation = locationRoot;
 
       const info = installState.get(locator)!;
-      let realLocator = structUtils.parseLocator(locator);
-      if (structUtils.isVirtualLocator(realLocator))
-        realLocator = structUtils.devirtualizeLocator(realLocator);
-      const realLocatorHash = realLocator.locatorHash;
+      const realLocatorHash = getRealLocatorHash(locator);
       const srcDir = info.target;
       const dstDir = location;
       if (srcDir === dstDir)
