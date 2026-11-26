@@ -66,6 +66,8 @@ export const LEGACY_PLUGINS = new Set([
 ]);
 
 const IGNORED_ENV_VARIABLES = new Set([
+  // Where to write the fetch diagnostics (see `fetchDiagnostics.ts`)
+  `fetchDiagnostics`,
   // Used by our test environment
   `isTestEnv`,
   `injectNpmUser`,
