@@ -2375,7 +2375,9 @@ async function persistBinSymlinks(previousBinSymlinks: BinSymlinkMap, binSymlink
         await xfs.removePromise(symlinkPath);
         await symlinkPromise(target, symlinkPath, windowsLinkType);
         if (ppath.contains(projectCwd, await xfs.realpathPromise(target)) !== null) {
-          // Most binaries are already executable in their archive, and a stat costs less than a chmod
+          // Most binaries are already executable, and a chmod that changes nothing is not free: it costs more than
+          // a stat, and it still moves the file's ctime. A workspace's own binaries are tracked files, so git would
+          // take them for changed after every install that writes their links, and refresh its whole index.
           const makeExecutable = async (file: PortablePath) => {
             const stats = await xfs.statPromise(file).catch(() => null);
             if (stats === null)
@@ -2388,18 +2390,14 @@ async function persistBinSymlinks(previousBinSymlinks: BinSymlinkMap, binSymlink
             }
           };
 
-          if (packageCopies === null) {
-            await xfs.chmodPromise(target, 0o755);
-          } else {
-            await makeExecutable(target);
+          await makeExecutable(target);
 
-            if (target.split(ppath.sep).includes(NODE_MODULES)) {
-              // Cloned copies don't share inodes like hardlinked ones, so the mode has to reach each copy explicitly
-              const packageRoot = getLocationPackageRoot(target);
-              for (const copy of packageCopies.get(packageRoot) ?? []) {
-                if (copy !== packageRoot) {
-                  await makeExecutable(ppath.join(copy, ppath.relative(packageRoot, target)));
-                }
+          if (packageCopies !== null && target.split(ppath.sep).includes(NODE_MODULES)) {
+            // Cloned copies don't share inodes like hardlinked ones, so the mode has to reach each copy explicitly
+            const packageRoot = getLocationPackageRoot(target);
+            for (const copy of packageCopies.get(packageRoot) ?? []) {
+              if (copy !== packageRoot) {
+                await makeExecutable(ppath.join(copy, ppath.relative(packageRoot, target)));
               }
             }
           }
