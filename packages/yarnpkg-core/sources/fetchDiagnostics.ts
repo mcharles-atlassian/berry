@@ -1,6 +1,6 @@
-import fs            from 'fs';
-import path          from 'path';
-import {performance} from 'perf_hooks';
+import fs                                 from 'fs';
+import path                               from 'path';
+import {monitorEventLoopDelay, performance} from 'perf_hooks';
 
 /**
  * Opt-in tracing of the fetch step (and of the cache checks other steps do).
@@ -32,7 +32,12 @@ type Phase = {
   eluIdle: number;
   cpuUser: number;
   cpuSystem: number;
+  // How late the event loop ran its timers (the main thread was busy), in milliseconds
+  loopDelay: {mean: number, p50: number, p99: number, max: number};
 };
+
+// How often a phase checks how long the thread pool takes to run a trivial task
+const PROBE_INTERVAL = 2;
 
 const spans = new Map<string, Spans>();
 const counters = new Map<string, number>();
@@ -108,9 +113,24 @@ export async function phase<T>(name: string, fn: () => Promise<T>): Promise<T> {
   const elu = performance.eventLoopUtilization();
   const cpu = process.cpuUsage();
 
+  const loopDelay = monitorEventLoopDelay({resolution: 1});
+  loopDelay.enable();
+
+  // A trivial thread pool task, issued at a fixed pace: how long it takes to come back tells how long the tasks
+  // of the phase wait for a thread (plus for the main thread to pick the result up, which `loopDelay` shows)
+  const probe = setInterval(() => {
+    const probeStart = performance.now();
+    fs.stat(process.execPath, () => {
+      record(`probe.threadpool.${name}`, probeStart);
+    });
+  }, PROBE_INTERVAL);
+
   try {
     return await fn();
   } finally {
+    clearInterval(probe);
+    loopDelay.disable();
+
     const eluDelta = performance.eventLoopUtilization(elu);
     const cpuDelta = process.cpuUsage(cpu);
 
@@ -122,6 +142,12 @@ export async function phase<T>(name: string, fn: () => Promise<T>): Promise<T> {
       eluIdle: eluDelta.idle,
       cpuUser: cpuDelta.user / 1000,
       cpuSystem: cpuDelta.system / 1000,
+      loopDelay: {
+        mean: loopDelay.mean / 1e6,
+        p50: loopDelay.percentile(50) / 1e6,
+        p99: loopDelay.percentile(99) / 1e6,
+        max: loopDelay.max / 1e6,
+      },
     });
   }
 }
@@ -137,9 +163,12 @@ if (enabled) {
         argv: process.argv.slice(2),
         timeOrigin: performance.timeOrigin,
         exitAt: round(performance.now()),
+        // The clock CPU profiles use, to place their samples on this timeline
+        exitAtMonotonicUs: Number(process.hrtime.bigint() / 1000n),
         threadpoolSize: process.env.UV_THREADPOOL_SIZE ?? null,
-        phases: phases.map(({name, start, end, eluActive, eluIdle, cpuUser, cpuSystem}) => ({
+        phases: phases.map(({name, start, end, eluActive, eluIdle, cpuUser, cpuSystem, loopDelay}) => ({
           name, start: round(start), end: round(end), eluActive: round(eluActive), eluIdle: round(eluIdle), cpuUser: round(cpuUser), cpuSystem: round(cpuSystem),
+          loopDelay: {mean: round(loopDelay.mean), p50: round(loopDelay.p50), p99: round(loopDelay.p99), max: round(loopDelay.max)},
         })),
         counters: Object.fromEntries([...counters].sort()),
         slowest: slowest.map(({name, duration, detail}) => ({name, duration: round(duration), detail})),
