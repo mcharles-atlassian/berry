@@ -1656,7 +1656,10 @@ export class Project {
 
     let isInstallStatePersisted = false;
 
-    const isLocatorBuildable = (locator: Locator) => {
+    // The packages that have to be built before a given one: the ones with builds among its transitive
+    // dependencies (workspaces included, through their virtual instances too).
+    const getBuildDependencies = (locator: Locator) => {
+      const buildDependencies = new Set<LocatorHash>();
       const hashesToCheck = new Set([locator.locatorHash]);
 
       for (const locatorHash of hashesToCheck) {
@@ -1670,7 +1673,7 @@ export class Project {
             throw new Error(`Assertion failed: The resolution (${structUtils.prettyDescriptor(this.configuration, dependency)}) should have been registered`);
 
           if (resolution !== locator.locatorHash && buildablePackages.has(resolution))
-            return false;
+            buildDependencies.add(resolution);
 
           // Virtual workspaces don't have build scripts but the original might so we need to check it.
           const dependencyPkg = this.storedPackages.get(resolution);
@@ -1680,7 +1683,7 @@ export class Project {
           const workspace = this.tryWorkspaceByLocator(dependencyPkg);
           if (workspace) {
             if (workspace.anchoredLocator.locatorHash !== locator.locatorHash && buildablePackages.has(workspace.anchoredLocator.locatorHash))
-              return false;
+              buildDependencies.add(workspace.anchoredLocator.locatorHash);
 
             hashesToCheck.add(workspace.anchoredLocator.locatorHash);
           }
@@ -1689,16 +1692,44 @@ export class Project {
         }
       }
 
+      return buildDependencies;
+    };
+
+    const buildDependencies = new Map<LocatorHash, Set<LocatorHash>>();
+    installProfile.timeSync(`link.builds.dependencies`, () => {
+      for (const locatorHash of buildablePackages) {
+        const pkg = this.storedPackages.get(locatorHash);
+        if (!pkg)
+          throw new Error(`Assertion failed: The package should have been registered`);
+
+        buildDependencies.set(locatorHash, getBuildDependencies(pkg));
+      }
+    });
+
+    const isLocatorBuildable = (locator: Locator) => {
+      for (const locatorHash of buildDependencies.get(locator.locatorHash)!)
+        if (buildablePackages.has(locatorHash))
+          return false;
+
       return true;
     };
 
     const buildLimit = this.configuration.getLimit(`buildConcurrency`);
 
+    // A package is built as soon as the packages it depends on have been built (it might need them to build
+    // itself), whatever else is being built at the time: an unrelated slow build doesn't hold the others back.
+    const runningBuilds = new Map<LocatorHash, Promise<void>>();
+    const buildErrors: Array<unknown> = [];
+    const buildsStartTime = Date.now();
+    const buildTimeline: Array<{locator: string, startMs: number, endMs: number}> = [];
+
     while (buildablePackages.size > 0) {
-      const savedSize = buildablePackages.size;
-      const buildPromises: Array<Promise<unknown>> = [];
+      let hasSkippedBuilds = false;
 
       for (const locatorHash of buildablePackages) {
+        if (runningBuilds.has(locatorHash))
+          continue;
+
         const pkg = this.storedPackages.get(locatorHash);
         if (!pkg)
           throw new Error(`Assertion failed: The package should have been registered`);
@@ -1718,6 +1749,7 @@ export class Project {
         if (this.storedBuildState.get(pkg.locatorHash) === buildHash) {
           nextBState.set(pkg.locatorHash, buildHash);
           buildablePackages.delete(locatorHash);
+          hasSkippedBuilds = true;
           installProfile.count(`link.builds.unchanged`);
           continue;
         }
@@ -1737,6 +1769,8 @@ export class Project {
           report.reportInfo(MessageName.MUST_REBUILD, `${structUtils.prettyLocator(this.configuration, pkg)} must be rebuilt because its dependency tree changed`);
         else
           report.reportInfo(MessageName.MUST_BUILD, `${structUtils.prettyLocator(this.configuration, pkg)} must be built because it never has been before or the last one failed`);
+
+        const buildStartMs = Date.now() - buildsStartTime;
 
         const pkgBuilds = buildInfo.buildLocations.map(location => buildLimit(() => installProfile.time(`link.build ${structUtils.stringifyLocator(pkg)}`, async () => {
           if (!ppath.isAbsolute(location))
@@ -1812,25 +1846,32 @@ export class Project {
           return true;
         })));
 
-        buildPromises.push(
-          ...pkgBuilds,
-          Promise.allSettled(pkgBuilds).then(results => {
-            buildablePackages.delete(locatorHash);
+        runningBuilds.set(locatorHash, Promise.allSettled(pkgBuilds).then(results => {
+          buildablePackages.delete(locatorHash);
+          runningBuilds.delete(locatorHash);
 
-            if (results.every(result => result.status === `fulfilled` && result.value === true)) {
-              nextBState.set(pkg.locatorHash, buildHash);
-            }
-          }),
-        );
+          if (installProfile.enabled)
+            buildTimeline.push({locator: structUtils.stringifyLocator(pkg), startMs: buildStartMs, endMs: Date.now() - buildsStartTime});
+
+          for (const result of results)
+            if (result.status === `rejected`)
+              buildErrors.push(result.reason);
+
+          if (results.every(result => result.status === `fulfilled` && result.value === true)) {
+            nextBState.set(pkg.locatorHash, buildHash);
+          }
+        }));
       }
 
-      await miscUtils.allSettledSafe(buildPromises);
+      // A package that didn't need to be built may have been all another one was waiting for
+      if (hasSkippedBuilds)
+        continue;
 
-      // If we reach this code, it means that we have circular dependencies
-      // somewhere. Worst, it means that the circular dependencies both have
-      // build scripts, making them unsatisfiable.
+      // If we reach this code with nothing left to wait for, it means that we
+      // have circular dependencies somewhere. Worst, it means that the circular
+      // dependencies both have build scripts, making them unsatisfiable.
 
-      if (savedSize === buildablePackages.size) {
+      if (runningBuilds.size === 0) {
         const prettyLocators = Array.from(buildablePackages).map(locatorHash => {
           const pkg = this.storedPackages.get(locatorHash);
           if (!pkg)
@@ -1842,7 +1883,19 @@ export class Project {
         report.reportError(MessageName.CYCLIC_DEPENDENCIES, `Some packages have circular dependencies that make their build order unsatisfiable - as a result they won't be built (affected packages are: ${prettyLocators})`);
         break;
       }
+
+      await Promise.race(runningBuilds.values());
+
+      // Something went wrong around a build (not the build itself failing, which is reported): let the builds
+      // that are still running finish, then give up
+      if (buildErrors.length > 0) {
+        await Promise.allSettled(runningBuilds.values());
+        throw buildErrors[0];
+      }
     }
+
+    if (installProfile.enabled)
+      installProfile.note(`link.builds.timeline`, buildTimeline);
 
     // We can now update the storedBuildState, which will allow us to "remember"
     // what's the dependency tree subset that we used to build a specific
