@@ -30,10 +30,10 @@ import fs                     from 'fs';
  * only make the linker do things an install of this project could.
  *
  * These aren't `YARN_*` variables on purpose: those are settings, which are part of what decides whether an install
- * can be skipped, and where the caches come from doesn't change what gets installed. They are read and removed from
- * the environment when this module loads, which is before Yarn copies the environment for the scripts it runs: the
+ * can be skipped, and where the caches come from doesn't change what gets installed. Scripts don't get them (the
+ * plugin takes them out of every script environment, see `stripRemoteLinkCacheVariables`), nor does the helper: the
  * installs that build scripts start are small and have no use for a remote, and scripts have no business with its
- * credentials.
+ * credentials. A Yarn that only hands over to the build a project asks for passes them on untouched.
  */
 export type RemoteLinkCache = {
   /** The object stored under that name; null when the remote doesn't have it, can't be reached, or isn't trusted. Never throws. */
@@ -70,17 +70,14 @@ const SIGNATURE_BYTES = 64;
 const NOT_FOUND = 44;
 const TOO_LARGE = 45;
 
-const settings: Settings = {
-  location: process.env[ENV_NAME],
-  timeout: process.env[`${ENV_NAME}_TIMEOUT`],
-  upload: process.env[`${ENV_NAME}_UPLOAD`],
-  authorization: process.env[`${ENV_NAME}_AUTHORIZATION`],
-  key: process.env[`${ENV_NAME}_KEY`],
-};
-
-for (const name of Object.keys(process.env)) {
-  if (name === ENV_NAME || name.startsWith(`${ENV_NAME}_`)) {
-    delete process.env[name];
+/**
+ * Takes the variables of the remote out of an environment: the one a script is about to run in, or the helper's.
+ */
+export function stripRemoteLinkCacheVariables(env: Record<string, string | undefined>) {
+  for (const name of Object.keys(env)) {
+    if (name === ENV_NAME || name.startsWith(`${ENV_NAME}_`)) {
+      delete env[name];
+    }
   }
 }
 
@@ -89,7 +86,13 @@ let remote: RemoteLinkCache | null | undefined;
 export function getRemoteLinkCache(): RemoteLinkCache | null {
   if (typeof remote === `undefined`) {
     try {
-      remote = makeRemoteLinkCache(settings);
+      remote = makeRemoteLinkCache({
+        location: process.env[ENV_NAME],
+        timeout: process.env[`${ENV_NAME}_TIMEOUT`],
+        upload: process.env[`${ENV_NAME}_UPLOAD`],
+        authorization: process.env[`${ENV_NAME}_AUTHORIZATION`],
+        key: process.env[`${ENV_NAME}_KEY`],
+      });
     } catch {
       remote = null;
     }
@@ -310,8 +313,19 @@ function runHelper(spec: Record<string, unknown>, body: Buffer | null, timeoutMs
       let size = 0;
       let reason = ``;
 
-      const child = spawn(process.execPath, [`-e`, HELPER_SOURCE], {stdio: [`pipe`, `ignore`, `pipe`, `pipe`], windowsHide: true});
-      const [input, , errors, output] = child.stdio;
+      // The helper is told what it needs through its input; it has no use for the variables of the remote
+      const env = {...process.env};
+      stripRemoteLinkCacheVariables(env);
+
+      const child = spawn(process.execPath, [`-e`, HELPER_SOURCE], {stdio: [`pipe`, `ignore`, `pipe`, `pipe`], windowsHide: true, env});
+
+      // First of all: a process that can't be started (no descriptors left, say) reports it here, and an error
+      // nobody listens to would end this process
+      child.on(`error`, error => {
+        finish({code: null, output: Buffer.alloc(0), reason: error.message});
+      });
+
+      const [input, , errors, output] = child.stdio ?? [];
 
       timer = setTimeout(() => {
         try {
@@ -325,10 +339,6 @@ function runHelper(spec: Record<string, unknown>, body: Buffer | null, timeoutMs
 
         finish({code: null, output: Buffer.alloc(0), reason: `timed out`});
       }, timeoutMs);
-
-      child.on(`error`, error => {
-        finish({code: null, output: Buffer.alloc(0), reason: error.message});
-      });
 
       if (!input || !errors || !output) {
         finish({code: null, output: Buffer.alloc(0), reason: `the helper could not be started`});

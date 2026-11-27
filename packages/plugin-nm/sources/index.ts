@@ -7,6 +7,7 @@ import {getDirCloneStore}                   from './NodeModulesLinker';
 import {getGlobalHardlinksStore}            from './NodeModulesLinker';
 import {isNodeModulesUpToDate}              from './NodeModulesLinker';
 import {PnpLooseLinker}                     from './PnpLooseLinker';
+import {stripRemoteLinkCacheVariables}      from './remoteLinkCache';
 
 export {NodeModulesLinker};
 export {NodeModulesMode};
@@ -33,6 +34,11 @@ const plugin: Plugin<Hooks> = {
         return upToDate;
 
       return await isNodeModulesUpToDate(project);
+    },
+    // Scripts, and the installs they start, have no use for the remote of the link caches, and no business with
+    // its credentials
+    setupScriptEnvironment: async (project, env) => {
+      stripRemoteLinkCacheVariables(env);
     },
   },
   configuration: {

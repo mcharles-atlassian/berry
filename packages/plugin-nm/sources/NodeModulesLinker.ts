@@ -1103,9 +1103,9 @@ async function extractCustomPackageData(pkg: Package, fetchResult: FetchResult, 
     if (cachedPackageData === null && isPortableChecksum && packageDataCache.mayAskRemote) {
       // Unless an earlier install noted it next to the package in the global store, which is a small file away
       if (project.configuration.get(`nmMode`) === NodeModulesMode.HARDLINKS_GLOBAL) {
+        // (That isn't something to share: the remote wasn't asked, so there would be nothing to add it to.)
         const storedPackageData = readStorePackageData(getGlobalHardlinksStorePath(project.configuration), packageChecksum);
         if (storedPackageData !== null) {
-          packageDataCache.noteLearned();
           return storedPackageData;
         }
       }
