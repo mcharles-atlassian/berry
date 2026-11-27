@@ -21,6 +21,7 @@ import zlib                                                                 from
 import {DirCloner, cloneDirInto, ensureDirCloneSlot}                        from './dirClone';
 import {getDirCloneSlot, startDirCloner}                                    from './dirClone';
 import {Materializer, MaterializerWriteEntry}                               from './materializer';
+import {RemoteLinkCache, getRemoteLinkCache}                                from './remoteLinkCache';
 
 const STATE_FILE_VERSION = 1;
 const NODE_MODULES = `node_modules` as Filename;
@@ -152,10 +153,14 @@ class NodeModulesInstaller implements Installer {
 
   private realLocatorChecksums: Map<LocatorHash, string | null> = new Map();
 
+  // What the linker reads from the manifests of this install's packages, for the archives that are the same on
+  // every machine (those the lockfile has a checksum of)
+  private portablePackageData: Map<string, CustomPackageData> = new Map();
+
   private packageDataCache: PackageDataCache;
 
   constructor(private opts: LinkOptions) {
-    this.packageDataCache = new PackageDataCache(getPackageDataCachePath(opts.project.configuration));
+    this.packageDataCache = new PackageDataCache(getPackageDataCachePath(opts.project.configuration), getRemoteLinkCache(), () => getPackageDataRemoteName(opts.project));
   }
 
   private customData: NodeModulesCustomData = {
@@ -171,15 +176,20 @@ class NodeModulesInstaller implements Installer {
 
     const packageChecksum = await installProfile.time(`nm.installPackage.checksum`, () => getPackageChecksum(pkg, fetchResult, this.opts.project));
 
+    const isPortableChecksum = packageChecksum !== null && Boolean(fetchResult.checksum);
+
     let customPackageData = this.customData.store.get(pkg.locatorHash);
     if (typeof customPackageData === `undefined`) {
-      customPackageData = await installProfile.time(`nm.installPackage.extractPackageData`, () => extractCustomPackageData(pkg, fetchResult, {project: this.opts.project, packageChecksum, packageDataCache: this.packageDataCache}));
+      customPackageData = await installProfile.time(`nm.installPackage.extractPackageData`, () => extractCustomPackageData(pkg, fetchResult, {project: this.opts.project, packageChecksum, packageDataCache: this.packageDataCache, isPortableChecksum}));
       if (pkg.linkType === LinkType.HARD) {
         this.customData.store.set(pkg.locatorHash, customPackageData);
       }
     } else {
       installProfile.count(`nm.installPackage.packageDataReused`);
     }
+
+    if (isPortableChecksum)
+      this.portablePackageData.set(packageChecksum, customPackageData);
 
     // We don't link the package at all if it's for an unsupported platform
     if (!structUtils.isPackageCompatible(pkg, this.opts.project.configuration.getSupportedArchitectures()))
@@ -353,7 +363,29 @@ class NodeModulesInstaller implements Installer {
       },
     };
 
-    const {tree, errors, preserveSymlinksRequired, key: treeKey} = installProfile.spanSync(`nm.buildTree`, () => buildNodeModulesTreeCached(pnpApi, {hoistingLimitsByCwd, selfReferencesByCwd, project: this.opts.project, packages: this.localStore.values()}));
+    const treeCacheOptions: TreeCacheOptions = {hoistingLimitsByCwd, selfReferencesByCwd, project: this.opts.project, packages: [...this.localStore.values()]};
+    const remoteLinkCache = getRemoteLinkCache();
+
+    let treeCache: TreeCache | null = null;
+    let isTreeFromRemote = false;
+    let treeResult: ReturnType<typeof buildNodeModulesTreeCached>;
+
+    const endBuildTree = installProfile.start(`nm.buildTree`);
+    try {
+      treeCache = getTreeCache(treeCacheOptions);
+
+      // A tree this machine doesn't have yet may have been built by another one
+      if (treeCache !== null && remoteLinkCache !== null && !xfs.existsSync(treeCache.cachePath) && !xfs.existsSync(treeCache.rejectedPath)) {
+        const cache = treeCache;
+        isTreeFromRemote = await installProfile.span(`nm.treeCache.remote`, () => fetchRemoteTree(cache, remoteLinkCache, treeCacheOptions));
+      }
+
+      treeResult = buildNodeModulesTreeCached(pnpApi, treeCacheOptions, treeCache, {fromRemote: isTreeFromRemote});
+    } finally {
+      endBuildTree();
+    }
+
+    const {tree, errors, preserveSymlinksRequired, key: treeKey, built: isTreeBuilt} = treeResult;
     if (!tree) {
       for (const {messageName, text} of errors)
         this.opts.report.reportError(messageName, text);
@@ -412,26 +444,38 @@ class NodeModulesInstaller implements Installer {
     const repairedBinTargets: Array<PortablePath> = [];
 
     const endPersist = installProfile.start(`nm.persist`);
-    await persistNodeModules(preinstallState, locatorMap, packageMap, {
-      baseFs: defaultFsLayer,
-      project: this.opts.project,
-      report: this.opts.report,
-      realLocatorChecksums: this.realLocatorChecksums,
-      missingBinTargets,
-      previouslyRepairedBinTargets: this.customData.repairedBinTargets ?? [],
-      repairedBinTargets,
-      loadManifest: async locatorKey => {
-        const locator = structUtils.parseLocator(locatorKey);
+    try {
+      await persistNodeModules(preinstallState, locatorMap, packageMap, {
+        baseFs: defaultFsLayer,
+        project: this.opts.project,
+        report: this.opts.report,
+        realLocatorChecksums: this.realLocatorChecksums,
+        missingBinTargets,
+        previouslyRepairedBinTargets: this.customData.repairedBinTargets ?? [],
+        repairedBinTargets,
+        loadManifest: async locatorKey => {
+          const locator = structUtils.parseLocator(locatorKey);
 
-        const slot = this.localStore.get(locator.locatorHash);
-        if (typeof slot === `undefined`)
-          throw new Error(`Assertion failed: Expected the slot to exist`);
+          const slot = this.localStore.get(locator.locatorHash);
+          if (typeof slot === `undefined`)
+            throw new Error(`Assertion failed: Expected the slot to exist`);
 
-        return slot.customPackageData.manifest;
-      },
-    });
+          return slot.customPackageData.manifest;
+        },
+      });
+    } catch (error) {
+      // Whatever went wrong, a tree that came from elsewhere isn't kept, and the next install builds its own
+      if (isTreeFromRemote && treeCache !== null)
+        rejectRemoteTree(treeCache);
 
-    endPersist();
+      throw error;
+    } finally {
+      endPersist();
+    }
+
+    // Now that it linked, the tree of a remote is as good as one built here
+    if (isTreeFromRemote && treeCache !== null)
+      keepRemoteTree(treeCache);
 
     if (isPackageMapWritten) {
       const stamp = packageMapKey !== null ? getPackageMapStamp() : null;
@@ -439,6 +483,16 @@ class NodeModulesInstaller implements Installer {
     }
 
     await installProfile.span(`nm.packageDataCache.persist`, () => this.packageDataCache.persist());
+
+    // What this install had to work out, for the machines that will install the same graph
+    if (remoteLinkCache?.canUpload) {
+      await installProfile.span(`nm.remoteCache.upload`, async () => {
+        if (treeCache !== null && isTreeBuilt)
+          await uploadTree(treeCache, remoteLinkCache);
+
+        await this.packageDataCache.upload(this.portablePackageData);
+      });
+    }
 
     this.customData.missingBinTargets = missingBinTargets;
     this.customData.repairedBinTargets = repairedBinTargets;
@@ -513,24 +567,159 @@ type SerializedTreeNode =
  * machine can share their trees. `AFM_YARN_TREE_CACHE=0` turns the cache off, and `AFM_YARN_TREE_CACHE=verify`
  * builds the tree anyway and fails the install if it differs from the cached one.
  */
-function buildNodeModulesTreeCached(pnpApi: PnpApi, {hoistingLimitsByCwd, selfReferencesByCwd, project, packages}: TreeCacheOptions) {
+function buildNodeModulesTreeCached(pnpApi: PnpApi, {hoistingLimitsByCwd, selfReferencesByCwd, project}: TreeCacheOptions, treeCache: TreeCache | null, {fromRemote = false}: {fromRemote?: boolean} = {}) {
   const build = () => buildNodeModulesTree(pnpApi, {pnpifyFs: false, validateExternalSoftLinks: true, hoistingLimitsByCwd, project, selfReferencesByCwd});
 
+  if (treeCache === null)
+    return {...build(), key: undefined, built: false};
+
   const mode = process.env.AFM_YARN_TREE_CACHE;
+  const {key, cacheDir, cachePath, encodePath, decodePath} = treeCache;
+
+  // A tree that was just fetched waits under another name until this install has linked with it
+  const readPath = fromRemote ? treeCache.remotePath : cachePath;
+
+  const serialize = (tree: NodeModulesTree, preserveSymlinksRequired: boolean) => {
+    const nodes: Array<SerializedTreeNode> = [];
+    for (const [location, node] of tree) {
+      if (node.dirList) {
+        nodes.push([encodePath(location), [...node.dirList]]);
+      } else {
+        nodes.push([encodePath(location), node.locator, encodePath(node.target), node.linkType, node.nodePath, node.aliases]);
+      }
+    }
+
+    return JSON.stringify({version: TREE_CACHE_VERSION, key, preserveSymlinksRequired, nodes});
+  };
+
+  let cached: {tree: NodeModulesTree, preserveSymlinksRequired: boolean} | null = null;
+  try {
+    const data = installProfile.spanSync(`nm.treeCache.read`, () => JSON.parse(zlib.gunzipSync(xfs.readFileSync(readPath)).toString()));
+    if (data.version === TREE_CACHE_VERSION && data.key === key && Array.isArray(data.nodes)) {
+      const tree: NodeModulesTree = new Map();
+      for (const node of data.nodes as Array<SerializedTreeNode>) {
+        if (node.length === 2) {
+          tree.set(decodePath(node[0]), {dirList: new Set(node[1] as Array<Filename>)});
+        } else {
+          tree.set(decodePath(node[0]), {locator: node[1], target: decodePath(node[2]), linkType: node[3] as LinkType, nodePath: node[4], aliases: node[5]} as any);
+        }
+      }
+
+      cached = {tree, preserveSymlinksRequired: data.preserveSymlinksRequired === true};
+    }
+  } catch {
+    // Missing or unreadable: the tree is built as usual
+  }
+
+  if (cached !== null) {
+    installProfile.count(`nm.treeCache.hit`);
+
+    if (mode === `verify`) {
+      const fresh = build();
+      if (fresh.tree === null || fresh.errors.length > 0 || serialize(fresh.tree, fresh.preserveSymlinksRequired) !== serialize(cached.tree, cached.preserveSymlinksRequired)) {
+        throw new Error(`Assertion failed: The cached node_modules tree (${npath.fromPortablePath(readPath)}) differs from the one the hoister builds`);
+      }
+    }
+
+    // Marks the tree as recently used
+    try {
+      const now = new Date();
+      xfs.utimesSync(readPath, now, now);
+    } catch {}
+
+    return {tree: cached.tree, errors: [], preserveSymlinksRequired: cached.preserveSymlinksRequired, key, built: false};
+  }
+
+  installProfile.count(`nm.treeCache.miss`);
+
+  const result = {...build(), key, built: true};
+  if (result.tree === null || result.errors.length > 0)
+    return {...result, built: false};
+
+  const tree = result.tree;
+  installProfile.spanSync(`nm.treeCache.write`, () => {
+    const tmpPath = `${cachePath}.${process.pid}-${crypto.randomBytes(4).toString(`hex`)}.tmp` as PortablePath;
+    try {
+      xfs.mkdirSync(cacheDir, {recursive: true});
+      xfs.writeFileSync(tmpPath, zlib.gzipSync(serialize(tree, result.preserveSymlinksRequired), {level: 1}));
+      xfs.renameSync(tmpPath, cachePath);
+
+      pruneTreeCache(cacheDir);
+    } catch {
+      // It's a cache: failing to write it only costs the next install the time to build the tree again
+      try {
+        xfs.removeSync(tmpPath);
+      } catch {}
+    }
+  });
+
+  return result;
+}
+
+// Keeps the most recently used trees, and removes what an install that was killed between writing and renaming left
+function pruneTreeCache(cacheDir: PortablePath) {
+  const names = xfs.readdirSync(cacheDir);
+  const entries = names
+    .filter(name => name.endsWith(`.json.gz`) && !name.endsWith(REMOTE_TREE_SUFFIX))
+    .map(name => ({name, mtimeMs: xfs.statSync(ppath.join(cacheDir, name)).mtimeMs}))
+    .sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+  for (const {name} of entries.slice(TREE_CACHE_SIZE))
+    xfs.removeSync(ppath.join(cacheDir, name));
+
+  // Also what an install that was killed left of a tree it had fetched, and the marks of rejected trees once the
+  // remote had time to be put right
+  const now = Date.now();
+  for (const name of names) {
+    const maxAge = name.endsWith(`.tmp`) || name.endsWith(REMOTE_TREE_SUFFIX)
+      ? 60 * 60 * 1000
+      : name.endsWith(REJECTED_TREE_SUFFIX)
+        ? 7 * 24 * 60 * 60 * 1000
+        : null;
+
+    if (maxAge !== null && xfs.statSync(ppath.join(cacheDir, name)).mtimeMs < now - maxAge) {
+      xfs.removeSync(ppath.join(cacheDir, name));
+    }
+  }
+}
+
+const REMOTE_TREE_SUFFIX = `.remote.json.gz`;
+const REJECTED_TREE_SUFFIX = `.rejected`;
+
+type TreeCache = {
+  key: string;
+  cacheDir: PortablePath;
+  cachePath: PortablePath;
+  // Where a tree fetched from a remote waits until an install has linked with it
+  remotePath: PortablePath;
+  // Marks a tree of a remote that an install failed with: this machine builds its own from then on
+  rejectedPath: PortablePath;
+  // The name of the tree on a remote (see `remoteLinkCache.ts`)
+  remoteName: string;
+  encodePath: (p: string) => string;
+  decodePath: (p: string) => PortablePath;
+};
+
+/**
+ * Where the tree of this dependency graph is cached, or null when the cache is off.
+ */
+function getTreeCache({hoistingLimitsByCwd, selfReferencesByCwd, project, packages}: TreeCacheOptions): TreeCache | null {
   // The hoister's debug levels add checks and logs of their own
-  if (mode === `0` || typeof process.env.NM_DEBUG_LEVEL !== `undefined`)
-    return {...build(), key: undefined};
+  if (process.env.AFM_YARN_TREE_CACHE === `0` || typeof process.env.NM_DEBUG_LEVEL !== `undefined`)
+    return null;
 
   const projectCwd = project.cwd;
   const cacheFolder = project.configuration.get(`cacheFolder`);
 
+  // The cache folder first: it can be inside the project (it is when the global cache is off), and a package is at
+  // the same place in it wherever it is
   const encodePath = (p: string) => {
+    if (p.startsWith(cacheFolder) && p[cacheFolder.length] === ppath.sep)
+      return `C:${p.substring(cacheFolder.length)}`;
     if (p === projectCwd)
       return `P:`;
     if (p.startsWith(projectCwd) && p[projectCwd.length] === ppath.sep)
       return `P:${p.substring(projectCwd.length)}`;
-    if (p.startsWith(cacheFolder) && p[cacheFolder.length] === ppath.sep)
-      return `C:${p.substring(cacheFolder.length)}`;
 
     return p;
   };
@@ -609,96 +798,237 @@ function buildNodeModulesTreeCached(pnpApi: PnpApi, {hoistingLimitsByCwd, selfRe
   const cacheDir = ppath.join(project.configuration.get(`globalFolder`), `nm-tree-cache` as Filename, `v${TREE_CACHE_VERSION}` as Filename);
   const cachePath = ppath.join(cacheDir, `${key}.json.gz` as Filename);
 
-  const serialize = (tree: NodeModulesTree, preserveSymlinksRequired: boolean) => {
-    const nodes: Array<SerializedTreeNode> = [];
-    for (const [location, node] of tree) {
-      if (node.dirList) {
-        nodes.push([encodePath(location), [...node.dirList]]);
-      } else {
-        nodes.push([encodePath(location), node.locator, encodePath(node.target), node.linkType, node.nodePath, node.aliases]);
-      }
-    }
+  return {
+    key,
+    cacheDir,
+    cachePath,
+    remotePath: ppath.join(cacheDir, `${key}${REMOTE_TREE_SUFFIX}` as Filename),
+    rejectedPath: ppath.join(cacheDir, `${key}${REJECTED_TREE_SUFFIX}` as Filename),
+    remoteName: `nm-tree-cache/v${TREE_CACHE_VERSION}/${key}.json.gz`,
+    encodePath,
+    decodePath,
+  };
+}
 
-    return JSON.stringify({version: TREE_CACHE_VERSION, key, preserveSymlinksRequired, nodes});
+// What an object of a remote may inflate to: several times the tree of a project with 14,000 workspaces (10 MB), and
+// little enough to be parsed without holding the install up
+const REMOTE_OBJECT_MAX_BYTES = 64 * 1024 * 1024;
+
+/**
+ * Fetches the tree a remote has for this dependency graph, and puts it next to the local cache for this install to
+ * read. Returns whether it did; a remote that doesn't have the tree, can't be reached, or serves something that
+ * isn't exactly the tree an install of this project could have built just leaves the tree to be built.
+ *
+ * The tree only moves into the cache proper once the install has linked with it (see `keepRemoteTree`).
+ */
+async function fetchRemoteTree(treeCache: TreeCache, remote: RemoteLinkCache, options: Pick<TreeCacheOptions, `project` | `packages`>) {
+  const data = await remote.get(treeCache.remoteName);
+  if (data === null)
+    return false;
+
+  const canonical = installProfile.spanSync(`nm.treeCache.remoteCheck`, () => getCanonicalRemoteTree(data, treeCache, options));
+  if (canonical === null) {
+    installProfile.count(`nm.treeCache.remoteRejected`);
+    return false;
+  }
+
+  // What gets stored is what was checked, written the way this build writes its own trees
+  const tmpPath = `${treeCache.remotePath}.${process.pid}-${crypto.randomBytes(4).toString(`hex`)}.tmp` as PortablePath;
+  try {
+    await xfs.mkdirPromise(treeCache.cacheDir, {recursive: true});
+    await xfs.writeFilePromise(tmpPath, zlib.gzipSync(canonical, {level: 1}));
+    await xfs.renamePromise(tmpPath, treeCache.remotePath);
+  } catch {
+    await xfs.removePromise(tmpPath).catch(() => {});
+    return false;
+  }
+
+  installProfile.count(`nm.treeCache.remoteHit`);
+  return true;
+}
+
+function keepRemoteTree(treeCache: TreeCache) {
+  try {
+    xfs.renameSync(treeCache.remotePath, treeCache.cachePath);
+    pruneTreeCache(treeCache.cacheDir);
+  } catch {}
+}
+
+function rejectRemoteTree(treeCache: TreeCache) {
+  installProfile.count(`nm.treeCache.remoteDropped`);
+
+  try {
+    xfs.removeSync(treeCache.remotePath);
+  } catch {}
+
+  try {
+    xfs.writeFileSync(treeCache.rejectedPath, ``);
+  } catch {}
+}
+
+/**
+ * A tree from the local cache was written by an install of this machine. One from a remote wasn't, and the linker
+ * creates, replaces and removes whatever a tree says, through links too. So a remote tree is only used when it is,
+ * entry for entry, a tree the hoister's last step could have written for this install:
+ * - it starts with the project, mapped onto itself;
+ * - every other package is one of this install, with the link type and the location this install has for it;
+ * - it sits at `<parent>/node_modules/<name>`, where the parent is the project, a workspace or another linked folder
+ *   of the project, or a package copy listed before it. Nothing sits below a link, and no two entries share a path,
+ *   whatever the case of its letters;
+ * - the folder entries are rebuilt here from the packages, in the order the hoister adds them, and the whole list
+ *   has to come out identical to the one received.
+ *
+ * It returns the tree in the form this build stores its own, or null. Whether the packages are at the right places
+ * (the hoisting itself) can only be told by building the tree, which `AFM_YARN_TREE_CACHE=verify` does; short of
+ * that it rests on who made the tree, hence the signatures (see `remoteLinkCache.ts`).
+ */
+function getCanonicalRemoteTree(data: Buffer, {key, encodePath}: TreeCache, {project, packages}: Pick<TreeCacheOptions, `project` | `packages`>) {
+  let parsed: any;
+  try {
+    parsed = JSON.parse(zlib.gunzipSync(data, {maxOutputLength: REMOTE_OBJECT_MAX_BYTES}).toString());
+  } catch {
+    return null;
+  }
+
+  if (typeof parsed !== `object` || parsed === null || parsed.version !== TREE_CACHE_VERSION || parsed.key !== key || typeof parsed.preserveSymlinksRequired !== `boolean` || !Array.isArray(parsed.nodes))
+    return null;
+
+  const withoutTrailingSlash = (p: string) => p.endsWith(`/`) ? p.slice(0, -1) : p;
+  const isPlainName = (value: string) => value.length > 0 && value !== `.` && value !== `..` && !/[\\/\0-\x1f]/.test(value);
+  const isPlainText = (value: unknown): value is string => typeof value === `string` && !/[\0-\x1f]/.test(value);
+
+  // The link type and the target the hoister gives each package of this install (see `getTargetLocatorPath`)
+  const knownPackages = new Map<string, {linkType: string, target: string}>();
+  for (const {pkg, pnpNode} of packages) {
+    const location = npath.toPortablePath(pnpNode.packageLocation);
+
+    knownPackages.set(`${structUtils.stringifyIdent(pkg)}@${pkg.reference}`, {
+      linkType: pnpNode.linkType,
+      target: encodePath(structUtils.isVirtualLocator(pkg) ? VirtualFS.resolveVirtual(location) : location),
+    });
+  }
+
+  const nodes: Array<SerializedTreeNode> = [];
+  const nodesByLocation = new Map<string, SerializedTreeNode>();
+  const lowerCaseLocations = new Set<string>();
+
+  // Returns false for a path that is taken already, as it is or in another case
+  const addNode = (node: SerializedTreeNode) => {
+    const lowerCaseLocation = node[0].toLowerCase();
+    if (nodesByLocation.has(node[0]) || lowerCaseLocations.has(lowerCaseLocation))
+      return false;
+
+    nodes.push(node);
+    nodesByLocation.set(node[0], node);
+    lowerCaseLocations.add(lowerCaseLocation);
+    return true;
   };
 
-  let cached: {tree: NodeModulesTree, preserveSymlinksRequired: boolean} | null = null;
+  // The folders that may hold a node_modules folder
+  const parents = new Set<string>();
+  for (const workspace of project.workspaces) {
+    const encoded = encodePath(workspace.cwd);
+    if (encoded.startsWith(`P:`)) {
+      parents.add(encoded);
+    }
+  }
+
+  const topLevelLocator = project.topLevelWorkspace.anchoredLocator;
+  const rootKey = `${structUtils.stringifyIdent(topLevelLocator)}@${topLevelLocator.reference}`;
+  const root = knownPackages.get(rootKey);
+  if (typeof root === `undefined` || withoutTrailingSlash(root.target) !== `P:`)
+    return null;
+
+  let isFirst = true;
+  for (const node of parsed.nodes) {
+    if (!Array.isArray(node))
+      return null;
+
+    // The folder entries are rebuilt below
+    if (node.length === 2)
+      continue;
+
+    if (node.length !== 6)
+      return null;
+
+    const [location, locator, target, linkType, nodePath, aliases] = node;
+    if (typeof location !== `string` || typeof locator !== `string` || typeof target !== `string` || typeof linkType !== `string`)
+      return null;
+    if (!isPlainText(nodePath) || !Array.isArray(aliases) || !aliases.every(isPlainText))
+      return null;
+
+    const known = knownPackages.get(locator);
+    if (typeof known === `undefined` || target !== known.target || linkType !== known.linkType)
+      return null;
+
+    const packageNode: SerializedTreeNode = [location, locator, target, linkType, nodePath, aliases];
+
+    if (isFirst) {
+      isFirst = false;
+
+      if (locator !== rootKey || location !== root.target || nodePath !== `` || aliases.length > 0 || !addNode(packageNode))
+        return null;
+
+      continue;
+    }
+
+    const separator = location.lastIndexOf(`/${NODE_MODULES}/`);
+    if (separator === -1)
+      return null;
+
+    const parent = location.slice(0, separator);
+    const nameParts = location.slice(separator + NODE_MODULES.length + 2).split(`/`);
+    const isScoped = nameParts.length === 2;
+    if (!parents.has(parent) || nameParts.length > 2 || !nameParts.every(isPlainName) || nameParts[0].startsWith(`@`) !== isScoped || nameParts[0] === `@`)
+      return null;
+
+    if (!addNode(packageNode))
+      return null;
+
+    // Where the dependencies that aren't hoisted any higher go: into a copy, or into the folder a link points to
+    if (linkType === LinkType.HARD) {
+      parents.add(location);
+    } else if (target.startsWith(`P:`)) {
+      parents.add(withoutTrailingSlash(target));
+    }
+
+    // The folders between the first node_modules and the package, as `populateNodeModulesTree` records them
+    const segments = location.split(`/`);
+    const nodeModulesIndex = segments.indexOf(NODE_MODULES);
+    for (let segmentCount = segments.length - 1; segmentCount > nodeModulesIndex; --segmentCount) {
+      const dirPath = segments.slice(0, segmentCount).join(`/`);
+      const dirEntry = segments[segmentCount];
+
+      const dirNode = nodesByLocation.get(dirPath);
+      if (typeof dirNode === `undefined`) {
+        if (!addNode([dirPath, [dirEntry]])) {
+          return null;
+        }
+      } else if (dirNode.length === 2) {
+        if (dirNode[1].includes(dirEntry))
+          break;
+
+        dirNode[1].push(dirEntry);
+      }
+    }
+  }
+
+  if (isFirst || JSON.stringify(nodes) !== JSON.stringify(parsed.nodes))
+    return null;
+
+  return JSON.stringify({version: TREE_CACHE_VERSION, key, preserveSymlinksRequired: parsed.preserveSymlinksRequired, nodes});
+}
+
+// Shares the tree this install built with the machines that will install the same dependency graph
+async function uploadTree(treeCache: TreeCache, remote: RemoteLinkCache) {
+  let data: Buffer;
   try {
-    const data = installProfile.spanSync(`nm.treeCache.read`, () => JSON.parse(zlib.gunzipSync(xfs.readFileSync(cachePath)).toString()));
-    if (data.version === TREE_CACHE_VERSION && data.key === key && Array.isArray(data.nodes)) {
-      const tree: NodeModulesTree = new Map();
-      for (const node of data.nodes as Array<SerializedTreeNode>) {
-        if (node.length === 2) {
-          tree.set(decodePath(node[0]), {dirList: new Set(node[1] as Array<Filename>)});
-        } else {
-          tree.set(decodePath(node[0]), {locator: node[1], target: decodePath(node[2]), linkType: node[3] as LinkType, nodePath: node[4], aliases: node[5]} as any);
-        }
-      }
-
-      cached = {tree, preserveSymlinksRequired: data.preserveSymlinksRequired === true};
-    }
+    data = await xfs.readFilePromise(treeCache.cachePath);
   } catch {
-    // Missing or unreadable: the tree is built as usual
+    return;
   }
 
-  if (cached !== null) {
-    installProfile.count(`nm.treeCache.hit`);
-
-    if (mode === `verify`) {
-      const fresh = build();
-      if (fresh.tree === null || fresh.errors.length > 0 || serialize(fresh.tree, fresh.preserveSymlinksRequired) !== serialize(cached.tree, cached.preserveSymlinksRequired)) {
-        throw new Error(`Assertion failed: The cached node_modules tree (${npath.fromPortablePath(cachePath)}) differs from the one the hoister builds`);
-      }
-    }
-
-    // Marks the tree as recently used
-    try {
-      const now = new Date();
-      xfs.utimesSync(cachePath, now, now);
-    } catch {}
-
-    return {tree: cached.tree, errors: [], preserveSymlinksRequired: cached.preserveSymlinksRequired, key};
-  }
-
-  installProfile.count(`nm.treeCache.miss`);
-
-  const result = {...build(), key};
-  if (result.tree === null || result.errors.length > 0)
-    return result;
-
-  const tree = result.tree;
-  installProfile.spanSync(`nm.treeCache.write`, () => {
-    const tmpPath = `${cachePath}.${process.pid}-${crypto.randomBytes(4).toString(`hex`)}.tmp` as PortablePath;
-    try {
-      xfs.mkdirSync(cacheDir, {recursive: true});
-      xfs.writeFileSync(tmpPath, zlib.gzipSync(serialize(tree, result.preserveSymlinksRequired), {level: 1}));
-      xfs.renameSync(tmpPath, cachePath);
-
-      const names = xfs.readdirSync(cacheDir);
-      const entries = names
-        .filter(name => name.endsWith(`.json.gz`))
-        .map(name => ({name, mtimeMs: xfs.statSync(ppath.join(cacheDir, name)).mtimeMs}))
-        .sort((a, b) => b.mtimeMs - a.mtimeMs);
-
-      for (const {name} of entries.slice(TREE_CACHE_SIZE))
-        xfs.removeSync(ppath.join(cacheDir, name));
-
-      // What an install that was killed between writing and renaming left behind
-      const staleTime = Date.now() - 60 * 60 * 1000;
-      for (const name of names) {
-        if (name.endsWith(`.tmp`) && xfs.statSync(ppath.join(cacheDir, name)).mtimeMs < staleTime) {
-          xfs.removeSync(ppath.join(cacheDir, name));
-        }
-      }
-    } catch {
-      // It's a cache: failing to write it only costs the next install the time to build the tree again
-      try {
-        xfs.removeSync(tmpPath);
-      } catch {}
-    }
-  });
-
-  return result;
+  await remote.put(treeCache.remoteName, data);
 }
 
 type NodeModulesCustomData = {
@@ -731,7 +1061,7 @@ async function getPackageChecksum(pkg: Package, fetchResult: FetchResult, projec
   return null;
 }
 
-async function extractCustomPackageData(pkg: Package, fetchResult: FetchResult, {project, packageChecksum, packageDataCache}: {project: Project, packageChecksum: string | null, packageDataCache: PackageDataCache}) {
+async function extractCustomPackageData(pkg: Package, fetchResult: FetchResult, {project, packageChecksum, packageDataCache, isPortableChecksum}: {project: Project, packageChecksum: string | null, packageDataCache: PackageDataCache, isPortableChecksum: boolean}) {
   // Workspaces aren't cached (their manifest can change between installs), but the project already loaded them.
   // Whether they have a binding.gyp is never looked at (the core builds workspaces, from their scripts only), so
   // there's no need to check the disk for one in every workspace on every install
@@ -743,7 +1073,13 @@ async function extractCustomPackageData(pkg: Package, fetchResult: FetchResult, 
   // remembered by checksum. Without this, an install that starts without an install state (a new clone or worktree,
   // or one whose state was removed) opens every archive, which costs more than writing the packages on macOS.
   if (packageChecksum !== null) {
-    const cachedPackageData = packageDataCache.get(packageChecksum);
+    let cachedPackageData = packageDataCache.get(packageChecksum);
+
+    // Not known on this machine: a remote may know it, along with the other packages of the project. It's asked
+    // once per install, and only about archives that are the same everywhere.
+    if (cachedPackageData === null && isPortableChecksum && await packageDataCache.fetchRemote())
+      cachedPackageData = packageDataCache.get(packageChecksum);
+
     if (cachedPackageData !== null) {
       installProfile.count(`nm.installPackage.packageDataCached`);
       return cachedPackageData;
@@ -754,6 +1090,9 @@ async function extractCustomPackageData(pkg: Package, fetchResult: FetchResult, 
   if (packageChecksum !== null && project.configuration.get(`nmMode`) === NodeModulesMode.HARDLINKS_GLOBAL) {
     const customPackageData = extractCustomPackageDataFromStore(getGlobalHardlinksStorePath(project.configuration), packageChecksum);
     if (customPackageData !== null) {
+      if (isPortableChecksum)
+        packageDataCache.noteLearned();
+
       return customPackageData;
     }
   }
@@ -766,6 +1105,9 @@ async function extractCustomPackageData(pkg: Package, fetchResult: FetchResult, 
   if (packageChecksum !== null)
     packageDataCache.set(packageChecksum, customPackageData);
 
+  if (isPortableChecksum)
+    packageDataCache.noteLearned();
+
   return customPackageData;
 }
 
@@ -776,6 +1118,21 @@ const PACKAGE_DATA_CACHE_LIMIT = 200000;
 
 function getPackageDataCachePath(configuration: Configuration) {
   return ppath.join(configuration.get(`globalFolder`), `nm-package-data-v${PACKAGE_DATA_CACHE_VERSION}.json` as Filename);
+}
+
+/**
+ * The name, on a remote, of the package data of the archives this project installs: a hash of the checksums the
+ * lockfile records, which are the same on every machine and operating system (packages that only some platforms
+ * install have none).
+ */
+function getPackageDataRemoteName(project: Project) {
+  const hash = crypto.createHash(`sha256`);
+  for (const checksum of [...project.storedChecksums.values()].sort()) {
+    hash.update(checksum);
+    hash.update(`\0`);
+  }
+
+  return `nm-package-data/v${PACKAGE_DATA_CACHE_VERSION}/${hash.digest(`hex`)}.json.gz`;
 }
 
 // Most packages have no binaries, no install scripts and no binding.gyp; those are stored as 0
@@ -794,26 +1151,131 @@ class PackageDataCache {
   private added: Map<string, PackageDataCacheEntry> = new Map();
   private used: Set<string> = new Set();
 
-  constructor(private readonly path: PortablePath) {
+  // Asked at most once per install
+  private remoteFetch: Promise<boolean> | null = null;
+  // What the remote said. It's used by this install and passed on with what the install adds, but the file of this
+  // machine only ever holds what was read from archives here: what a remote says can't be checked without
+  // opening them.
+  private remoteEntries: Map<string, PackageDataCacheEntry> = new Map();
+  // How many packages neither this file nor a remote knew, among those whose archive is the same everywhere
+  private learned = 0;
+
+  constructor(private readonly path: PortablePath, private readonly remote: RemoteLinkCache | null = null, private readonly getRemoteName: () => string = () => ``) {
+  }
+
+  /**
+   * The well-formed entries of a cache file. Those of a remote are held to more: a binary of a package is linked
+   * under its name to its path, so neither may point out of where it belongs (a local file only ever holds what
+   * an archive of this machine declared).
+   */
+  private static parse(data: any, {fromRemote}: {fromRemote: boolean}) {
+    const entries = new Map<string, PackageDataCacheEntry>();
+    if (data?.version !== PACKAGE_DATA_CACHE_VERSION || typeof data.packages !== `object` || data.packages === null)
+      return entries;
+
+    const isPairList = (value: unknown) => Array.isArray(value) && value.every(pair => Array.isArray(pair) && pair.length === 2 && typeof pair[0] === `string` && typeof pair[1] === `string`);
+
+    // A binary is linked as `.bin/<name>` to `<package>/<path>`: the name has to be a file name, and the path has to
+    // stay inside the package
+    const isFileName = (value: string) => value.length > 0 && value !== `.` && value !== `..` && !/[\\/\0-\x1f]/.test(value);
+    const isConfinedPath = (value: string) => value.length > 0 && !/[\0-\x1f]/.test(value) && !ppath.isAbsolute(value as PortablePath) && !/^[a-zA-Z]:/.test(value) && !value.split(/[\\/]/).includes(`..`);
+    const isConfinedBin = ([name, target]: [string, string]) => isFileName(name) && isConfinedPath(target);
+    // The only scripts the linker keeps (see `makeCustomPackageData`)
+    const isBuildScript = ([name]: [string, string]) => name === `preinstall` || name === `install` || name === `postinstall`;
+
+    for (const [checksum, entry] of Object.entries(data.packages)) {
+      if (fromRemote && !/^[0-9a-f]{32,}$/.test(checksum))
+        continue;
+
+      if (entry === 0) {
+        entries.set(checksum, entry);
+      } else if (Array.isArray(entry) && entry.length === 3 && (entry[0] === 0 || entry[0] === 1) && isPairList(entry[1]) && isPairList(entry[2])) {
+        if (!fromRemote || ((entry[1] as Array<[string, string]>).every(isConfinedBin) && (entry[2] as Array<[string, string]>).every(isBuildScript))) {
+          entries.set(checksum, entry as PackageDataCacheEntry);
+        }
+      }
+    }
+
+    return entries;
   }
 
   private read() {
-    const entries = new Map<string, PackageDataCacheEntry>();
-
     try {
-      const data = JSON.parse(xfs.readFileSync(this.path, `utf8`));
-      if (data?.version === PACKAGE_DATA_CACHE_VERSION && typeof data.packages === `object` && data.packages !== null) {
-        const isPairList = (value: unknown) => Array.isArray(value) && value.every(pair => Array.isArray(pair) && pair.length === 2 && typeof pair[0] === `string` && typeof pair[1] === `string`);
+      return PackageDataCache.parse(JSON.parse(xfs.readFileSync(this.path, `utf8`)), {fromRemote: false});
+    } catch {
+      return new Map<string, PackageDataCacheEntry>();
+    }
+  }
 
-        for (const [checksum, entry] of Object.entries(data.packages)) {
-          if (entry === 0 || (Array.isArray(entry) && entry.length === 3 && (entry[0] === 0 || entry[0] === 1) && isPairList(entry[1]) && isPairList(entry[2]))) {
-            entries.set(checksum, entry as PackageDataCacheEntry);
-          }
+  /**
+   * Adds what a remote knows about the packages of this project to what this machine knows, for this install.
+   * Returns whether it added anything.
+   */
+  async fetchRemote() {
+    const remote = this.remote;
+    if (remote === null)
+      return false;
+
+    this.remoteFetch ??= (async () => {
+      const data = await remote.get(this.getRemoteName());
+      if (data === null)
+        return false;
+
+      let remoteEntries: Map<string, PackageDataCacheEntry>;
+      try {
+        remoteEntries = PackageDataCache.parse(JSON.parse(zlib.gunzipSync(data, {maxOutputLength: REMOTE_OBJECT_MAX_BYTES}).toString()), {fromRemote: true});
+      } catch {
+        installProfile.count(`nm.packageDataCache.remoteRejected`);
+        return false;
+      }
+
+      const entries = this.entries ??= this.read();
+      this.remoteEntries = remoteEntries;
+
+      let added = 0;
+      for (const [checksum, entry] of remoteEntries) {
+        if (!entries.has(checksum)) {
+          entries.set(checksum, entry);
+          added += 1;
         }
       }
-    } catch {}
 
-    return entries;
+      installProfile.count(`nm.packageDataCache.remoteEntries`, added);
+      return added > 0;
+    })();
+
+    return await this.remoteFetch;
+  }
+
+  noteLearned() {
+    this.learned += 1;
+  }
+
+  /**
+   * Shares the data of the packages of this install (by archive checksum), when the install had to work some of
+   * it out: either the remote had nothing for this project, or not everything. What the remote had stays in: an
+   * install of a few workspaces must not take away what an install of the others shared.
+   */
+  async upload(packageData: Map<string, CustomPackageData>) {
+    const remote = this.remote;
+    if (remote === null || !remote.canUpload || this.learned === 0)
+      return;
+
+    const merged = new Map(this.remoteEntries);
+    for (const [checksum, customPackageData] of packageData)
+      merged.set(checksum, PackageDataCache.makeEntry(customPackageData));
+
+    const packages: Record<string, PackageDataCacheEntry> = {};
+    for (const checksum of [...merged.keys()].sort())
+      packages[checksum] = merged.get(checksum)!;
+
+    await remote.put(this.getRemoteName(), zlib.gzipSync(JSON.stringify({version: PACKAGE_DATA_CACHE_VERSION, packages}), {level: 6}));
+  }
+
+  private static makeEntry({manifest, misc}: CustomPackageData): PackageDataCacheEntry {
+    return manifest.bin.size === 0 && manifest.scripts.size === 0 && !misc.hasBindingGyp
+      ? 0
+      : [misc.hasBindingGyp ? 1 : 0, [...manifest.bin], [...manifest.scripts]];
   }
 
   get(packageChecksum: string): CustomPackageData | null {
@@ -838,10 +1300,8 @@ class PackageDataCache {
     };
   }
 
-  set(packageChecksum: string, {manifest, misc}: CustomPackageData) {
-    const entry: PackageDataCacheEntry = manifest.bin.size === 0 && manifest.scripts.size === 0 && !misc.hasBindingGyp
-      ? 0
-      : [misc.hasBindingGyp ? 1 : 0, [...manifest.bin], [...manifest.scripts]];
+  set(packageChecksum: string, customPackageData: CustomPackageData) {
+    const entry = PackageDataCache.makeEntry(customPackageData);
 
     this.added.set(packageChecksum, entry);
     this.entries?.set(packageChecksum, entry);
