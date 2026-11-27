@@ -2,6 +2,8 @@ import fs                                 from 'fs';
 import path                               from 'path';
 import {monitorEventLoopDelay, performance, PerformanceObserver, constants} from 'perf_hooks';
 
+import * as stageTimings                  from './stageTimings';
+
 /**
  * Opt-in tracing of the fetch step (and of the cache checks other steps do).
  *
@@ -17,7 +19,10 @@ import {monitorEventLoopDelay, performance, PerformanceObserver, constants} from
  */
 const outputFolder = process.env.YARN_FETCH_DIAGNOSTICS;
 
-export const enabled = typeof outputFolder === `string` && outputFolder.length > 0;
+const hasOwnOutput = typeof outputFolder === `string` && outputFolder.length > 0;
+
+// Also on when `AFM_YARN_STAGE_TIMINGS` asks for every set of diagnostics in one file
+export const enabled = hasOwnOutput || stageTimings.enabled;
 
 type Spans = {
   starts: Array<number>;
@@ -170,35 +175,41 @@ function recordGarbageCollections(entries: Array<PerformanceEntry>) {
 
 gcObserver?.observe({entryTypes: [`gc`]});
 
-if (enabled) {
+function buildReport() {
+  recordGarbageCollections(gcObserver?.takeRecords() ?? []);
+
+  const round = (value: number) => Math.round(value * 1000) / 1000;
+
+  return {
+    pid: process.pid,
+    argv: process.argv.slice(2),
+    timeOrigin: performance.timeOrigin,
+    exitAt: round(performance.now()),
+    // The clock CPU profiles use, to place their samples on this timeline
+    exitAtMonotonicUs: Number(process.hrtime.bigint() / 1000n),
+    threadpoolSize: process.env.UV_THREADPOOL_SIZE ?? null,
+    phases: phases.map(({name, start, end, eluActive, eluIdle, cpuUser, cpuSystem, loopDelay}) => ({
+      name, start: round(start), end: round(end), eluActive: round(eluActive), eluIdle: round(eluIdle), cpuUser: round(cpuUser), cpuSystem: round(cpuSystem),
+      loopDelay: {mean: round(loopDelay.mean), p50: round(loopDelay.p50), p99: round(loopDelay.p99), max: round(loopDelay.max)},
+    })),
+    counters: Object.fromEntries([...counters].sort()),
+    slowest: slowest.map(({name, duration, detail}) => ({name, duration: round(duration), detail})),
+    spans: Object.fromEntries([...spans].sort().map(([name, {starts, ends}]) => [name, {
+      starts: starts.map(round),
+      ends: ends.map(round),
+    }])),
+  };
+}
+
+if (hasOwnOutput) {
   process.on(`exit`, () => {
-    recordGarbageCollections(gcObserver?.takeRecords() ?? []);
-
-    const round = (value: number) => Math.round(value * 1000) / 1000;
-
     try {
       fs.mkdirSync(outputFolder!, {recursive: true});
-      fs.writeFileSync(path.join(outputFolder!, `${process.pid}.json`), JSON.stringify({
-        pid: process.pid,
-        argv: process.argv.slice(2),
-        timeOrigin: performance.timeOrigin,
-        exitAt: round(performance.now()),
-        // The clock CPU profiles use, to place their samples on this timeline
-        exitAtMonotonicUs: Number(process.hrtime.bigint() / 1000n),
-        threadpoolSize: process.env.UV_THREADPOOL_SIZE ?? null,
-        phases: phases.map(({name, start, end, eluActive, eluIdle, cpuUser, cpuSystem, loopDelay}) => ({
-          name, start: round(start), end: round(end), eluActive: round(eluActive), eluIdle: round(eluIdle), cpuUser: round(cpuUser), cpuSystem: round(cpuSystem),
-          loopDelay: {mean: round(loopDelay.mean), p50: round(loopDelay.p50), p99: round(loopDelay.p99), max: round(loopDelay.max)},
-        })),
-        counters: Object.fromEntries([...counters].sort()),
-        slowest: slowest.map(({name, duration, detail}) => ({name, duration: round(duration), detail})),
-        spans: Object.fromEntries([...spans].sort().map(([name, {starts, ends}]) => [name, {
-          starts: starts.map(round),
-          ends: ends.map(round),
-        }])),
-      }));
+      fs.writeFileSync(path.join(outputFolder!, `${process.pid}.json`), JSON.stringify(buildReport()));
     } catch {
       // Diagnostics must never fail an install
     }
   });
 }
+
+stageTimings.register(`fetch`, buildReport);

@@ -42,6 +42,7 @@ import * as miscUtils                                                   from './
 import * as nodeUtils                                                   from './nodeUtils';
 import * as scriptUtils                                                 from './scriptUtils';
 import * as semverUtils                                                 from './semverUtils';
+import * as stageTimings                                                from './stageTimings';
 import * as structUtils                                                 from './structUtils';
 import {LinkType}                                                       from './types';
 import {Descriptor, Ident, Locator, Package}                            from './types';
@@ -2008,6 +2009,8 @@ export class Project {
   }
 
   async install(opts: InstallOptions) {
+    stageTimings.markInstall();
+
     return await diagUtils.span(`Project.install`, () => this.installImpl(opts));
   }
 

@@ -2,6 +2,8 @@ import fs                                 from 'fs';
 import path                               from 'path';
 import {PerformanceObserver, performance} from 'perf_hooks';
 
+import * as stageTimings                  from './stageTimings';
+
 /**
  * Opt-in diagnostics for the install pipeline. Nothing here runs unless one
  * of these environment variables is set (neither is a Yarn setting, hence no
@@ -27,7 +29,8 @@ const profileDir = process.env.AFM_YARN_CPUPROFILE || null;
 const profiledSpans = new Set((process.env.AFM_YARN_CPUPROFILE_SPANS || `resolveEverything`).split(`,`));
 const profileInterval = Number(process.env.AFM_YARN_CPUPROFILE_INTERVAL || 200);
 
-export const enabled = diagnosticsDir !== null;
+// Also on when `AFM_YARN_STAGE_TIMINGS` asks for every set of diagnostics in one file
+export const enabled = diagnosticsDir !== null || stageTimings.enabled;
 export const profiling = profileDir !== null;
 
 type Span = {name: string, depth: number, start: number, end: number | null};
@@ -272,11 +275,11 @@ async function startProfile(name: string): Promise<() => Promise<void>> {
   };
 }
 
-function flush() {
+function buildOutput() {
   for (const span of openSpans)
     span.end = performance.now();
 
-  const output = {
+  return {
     pid: process.pid,
     argv: process.argv.slice(2),
     node: process.version,
@@ -307,12 +310,16 @@ function flush() {
     })),
     values: Object.fromEntries(values),
   };
+}
 
+function flush() {
   fs.mkdirSync(diagnosticsDir!, {recursive: true});
-  fs.writeFileSync(path.join(diagnosticsDir!, `diag-${process.pid}.json`), JSON.stringify(output, null, 2));
+  fs.writeFileSync(path.join(diagnosticsDir!, `diag-${process.pid}.json`), JSON.stringify(buildOutput(), null, 2));
 }
 
 const loadedAt = performance.now();
 
-if (enabled)
+if (diagnosticsDir !== null)
   process.on(`exit`, flush);
+
+stageTimings.register(`resolution`, buildOutput);

@@ -1,6 +1,8 @@
 import fs            from 'fs';
 import {performance} from 'perf_hooks';
 
+import * as stageTimings from './stageTimings';
+
 /**
  * Diagnostics for the install: where the time goes, and what it does to the
  * filesystem. Off unless `AFM_YARN_INSTALL_PROFILE` names the file the report
@@ -12,7 +14,10 @@ import {performance} from 'perf_hooks';
  */
 const outputPath = process.env.AFM_YARN_INSTALL_PROFILE;
 
-export const enabled = typeof outputPath === `string` && outputPath.length > 0;
+const hasOwnOutput = typeof outputPath === `string` && outputPath.length > 0;
+
+// Also on when `AFM_YARN_STAGE_TIMINGS` asks for every set of diagnostics in one file
+export const enabled = hasOwnOutput || stageTimings.enabled;
 
 // Build scripts may run Yarn themselves; those processes must not overwrite the report of the install that started them
 delete process.env.AFM_YARN_INSTALL_PROFILE;
@@ -200,7 +205,7 @@ function countCalls(target: any, name: string, key: string) {
   target[name] = wrapper;
 }
 
-function writeReport() {
+function buildReport() {
   const sortedSpans = [...spans].sort((a, b) => a.start - b.start);
   const round = (value: number) => Math.round(value * 1000) / 1000;
 
@@ -211,6 +216,8 @@ function writeReport() {
     platform: process.platform,
     arch: process.arch,
     startedAt: new Date(Date.now() - (performance.now() - origin)).toISOString(),
+    // When this module was loaded (which happens while the CLI boots), in milliseconds since the process started: span starts count from here
+    originMs: round(origin),
     // Since this module was loaded, which happens while the CLI boots
     totalMs: round(performance.now() - origin),
     resourceUsage: process.resourceUsage(),
@@ -222,8 +229,12 @@ function writeReport() {
     ops: Object.fromEntries([...ops].sort()),
   };
 
+  return report;
+}
+
+function writeReport() {
   try {
-    fs.writeFileSync(outputPath!, `${JSON.stringify(report, null, 2)}\n`);
+    fs.writeFileSync(outputPath!, `${JSON.stringify(buildReport(), null, 2)}\n`);
   } catch {
     // Diagnostics must never fail an install
   }
@@ -236,5 +247,8 @@ if (enabled) {
     countCalls(fs.promises, name, name);
   }
 
-  process.on(`exit`, writeReport);
+  if (hasOwnOutput)
+    process.on(`exit`, writeReport);
+
+  stageTimings.register(`installProfile`, buildReport);
 }
