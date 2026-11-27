@@ -1098,10 +1098,22 @@ async function extractCustomPackageData(pkg: Package, fetchResult: FetchResult, 
   if (packageChecksum !== null) {
     let cachedPackageData = packageDataCache.get(packageChecksum);
 
-    // Not known on this machine: a remote may know it, along with the other packages of the project. It's asked
-    // once per install, and only about archives that are the same everywhere.
-    if (cachedPackageData === null && isPortableChecksum && await packageDataCache.fetchRemote())
-      cachedPackageData = packageDataCache.get(packageChecksum);
+    // Not in the file of this machine: a remote may know it, along with the other packages of the project. It's
+    // asked once per install, and only about archives that are the same everywhere.
+    if (cachedPackageData === null && isPortableChecksum && packageDataCache.mayAskRemote) {
+      // Unless an earlier install noted it next to the package in the global store, which is a small file away
+      if (project.configuration.get(`nmMode`) === NodeModulesMode.HARDLINKS_GLOBAL) {
+        const storedPackageData = readStorePackageData(getGlobalHardlinksStorePath(project.configuration), packageChecksum);
+        if (storedPackageData !== null) {
+          packageDataCache.noteLearned();
+          return storedPackageData;
+        }
+      }
+
+      if (await packageDataCache.fetchRemote()) {
+        cachedPackageData = packageDataCache.get(packageChecksum);
+      }
+    }
 
     if (cachedPackageData !== null) {
       installProfile.count(`nm.installPackage.packageDataCached`);
@@ -1176,9 +1188,7 @@ class PackageDataCache {
 
   // Asked at most once per install
   private remoteFetch: Promise<boolean> | null = null;
-  // What the remote said. It's used by this install and passed on with what the install adds, but the file of this
-  // machine only ever holds what was read from archives here: what a remote says can't be checked without
-  // opening them.
+  // What the remote said, to pass on with what this install adds
   private remoteEntries: Map<string, PackageDataCacheEntry> = new Map();
   // How many packages neither this file nor a remote knew, among those whose archive is the same everywhere
   private learned = 0;
@@ -1230,13 +1240,18 @@ class PackageDataCache {
     }
   }
 
+  // Unlike a tree, what a remote says about packages can't be checked without opening their archives, which is
+  // the work it saves; and it ends up in the install state. So it's only taken from someone who signed it.
+  get mayAskRemote() {
+    return this.remote !== null && this.remote.isSigned && this.remoteFetch === null;
+  }
+
   /**
-   * Adds what a remote knows about the packages of this project to what this machine knows, for this install.
-   * Returns whether it added anything.
+   * Adds what a remote knows about the packages of this project to what this machine knows. Returns whether it
+   * added anything. What it adds is kept like what is read from archives (it comes from someone this machine
+   * trusts), so that the next install finds it here and doesn't ask.
    */
   async fetchRemote() {
-    // Unlike a tree, what a remote says about packages can't be checked without opening their archives, which is
-    // the work it saves; and it ends up in the install state. So it's only taken from someone who signed it.
     const remote = this.remote;
     if (remote === null || !remote.isSigned)
       return false;
@@ -1261,6 +1276,7 @@ class PackageDataCache {
       for (const [checksum, entry] of remoteEntries) {
         if (!entries.has(checksum)) {
           entries.set(checksum, entry);
+          this.added.set(checksum, entry);
           added += 1;
         }
       }
@@ -1373,25 +1389,32 @@ type StorePackageData = {
 
 // Synchronous on purpose: packages are installed one after the other, so each round-trip through the libuv threadpool
 // would add up, while these calls only take a few microseconds each
+function readStorePackageData(globalHardlinksStore: PortablePath, packageChecksum: string) {
+  let packageData: StorePackageData | null = null;
+  try {
+    packageData = JSON.parse(xfs.readFileSync(getStorePackageDataPath(globalHardlinksStore, packageChecksum), `utf8`));
+  } catch {}
+
+  if (packageData?.version !== 1)
+    return null;
+
+  return {
+    manifest: {
+      bin: new Map(packageData.bin as Array<[string, PortablePath]>),
+      scripts: new Map(packageData.scripts),
+    },
+    misc: {
+      hasBindingGyp: packageData.hasBindingGyp,
+    },
+  };
+}
+
 function extractCustomPackageDataFromStore(globalHardlinksStore: PortablePath, packageChecksum: string) {
   const packageDataPath = getStorePackageDataPath(globalHardlinksStore, packageChecksum);
 
-  let packageData: StorePackageData | null = null;
-  try {
-    packageData = JSON.parse(xfs.readFileSync(packageDataPath, `utf8`));
-  } catch {}
-
-  if (packageData?.version === 1) {
-    return {
-      manifest: {
-        bin: new Map(packageData.bin as Array<[string, PortablePath]>),
-        scripts: new Map(packageData.scripts),
-      },
-      misc: {
-        hasBindingGyp: packageData.hasBindingGyp,
-      },
-    };
-  }
+  const storedPackageData = readStorePackageData(globalHardlinksStore, packageChecksum);
+  if (storedPackageData !== null)
+    return storedPackageData;
 
   let index: Record<string, DirEntry>;
   try {
