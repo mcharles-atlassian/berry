@@ -30,6 +30,12 @@ export class Materializer {
   private nextId = 0;
 
   /**
+   * True once a worker found that files of the global hardlinks store can't be
+   * linked into node_modules (EXDEV): no package can come from the store then.
+   */
+  public storeOnAnotherDevice = false;
+
+  /**
    * Follows the settings of Yarn's other worker pools (`taskPoolMode`,
    * `taskPoolConcurrency`). Returns null when the work should stay on the
    * main thread, in which case the callers use their regular code path.
@@ -61,8 +67,11 @@ export class Materializer {
       const worker = new Worker(source, {eval: true, workerData: {profile: installProfile.enabled}});
       const slot: Materializer[`workers`][number] = {worker, pending: new Set(), error: null};
 
-      worker.on(`message`, ({id, done, error, profile, refusal}: MaterializerResponse) => {
+      worker.on(`message`, ({id, done, error, profile, refusal, crossDevice}: MaterializerResponse) => {
         slot.pending.delete(id);
+
+        if (crossDevice)
+          this.storeOnAnotherDevice = true;
 
         // Shows in the install profile: a store that keeps refusing packages would otherwise only look slow
         if (typeof refusal !== `undefined`) {
@@ -124,7 +133,7 @@ export class Materializer {
    * Adds a package to the global hardlinks store, and links it from there:
    * the worker reads the archive, stores every file under the hash of its
    * content, and writes the index of the package last, so that later installs
-   * can use `linkFromStore`. Resolves to `false`, with nothing left in the
+   * can use `linkFromStore`. Resolves to `false`, with no file left in the
    * destination, if the archive isn't one the worker can read, or if the store
    * isn't as expected (a stored file whose content differs, a store on another
    * device); the regular code path then takes over, and repairs the store.
@@ -265,6 +274,8 @@ type MaterializerResponse = {
   profile?: {kind: string, elapsed: number, ops: Record<string, number>};
   // Why the worker left the package to the main thread, when something went wrong
   refusal?: string;
+  // A link between the global hardlinks store and node_modules failed because they're on different filesystems
+  crossDevice?: boolean;
 };
 
 type StoreIndexEntry = {
@@ -313,20 +324,32 @@ function materializerWorker(parentPort: import('worker_threads').MessagePort, fs
     createdDirs.push(...created.reverse());
   };
 
-  const undo = (createdFiles: Array<string>, createdDirs: Array<string>) => {
+  // Removes what a package that couldn't be completed left behind: its files, and the folders that are its own.
+  // The package folder itself, the folders above it and a `node_modules` folder inside it stay, even when this call
+  // created them: other threads create packages in there at the same time, and a folder that disappears under a
+  // recursive mkdir makes that mkdir fail (ENOENT on macOS, ENOTDIR on Linux), which fails the install. With a
+  // store that no package can be linked from (another filesystem), every package ends up here.
+  const undo = (createdFiles: Array<string>, createdDirs: Array<string>, dstDir: string) => {
     for (const file of createdFiles.reverse()) {
       try {
         fs.rmSync(file, {force: true});
       } catch {}
     }
 
-    // Only empty directories are removed: another package of the same scope may be written at the same time
+    const ownPrefix = `${dstDir.replace(/[\\/]+$/, ``)}${path.sep}`;
+    const sharedDir = `${ownPrefix}node_modules`;
     for (const dir of createdDirs.reverse()) {
+      if (!dir.startsWith(ownPrefix) || dir === sharedDir || dir.startsWith(`${sharedDir}${path.sep}`))
+        continue;
+
       try {
         fs.rmdirSync(dir);
       } catch {}
     }
   };
+
+  // Set when a link between the store and a package folder failed with EXDEV; sent along with the next response
+  let crossDevice = false;
 
   const linkFromStore = ({dstDir, indexPath, storePath, mtimeAccuracy}: {dstDir: string, indexPath: string, storePath: string, mtimeAccuracy: number}) => {
     let entries: Array<[string, StoreIndexEntry]>;
@@ -392,9 +415,13 @@ function materializerWorker(parentPort: import('worker_threads').MessagePort, fs
           createdFiles.push(dstPath);
         }
       }
-    } catch {
-      // The store changed under our feet: undo what we did, and let the main thread do it again
-      undo(createdFiles, createdDirs);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === `EXDEV`)
+        crossDevice = true;
+
+      // The store changed under our feet, or is on another filesystem: undo what we did, and let the main thread
+      // deal with the package
+      undo(createdFiles, createdDirs, dstDir);
       return false;
     }
 
@@ -839,8 +866,12 @@ function materializerWorker(parentPort: import('worker_threads').MessagePort, fs
 
       return true;
     } catch (error) {
-      // Nothing is left in the destination; what went into the store is complete, and stays there
-      undo(createdFiles, createdDirs);
+      if ((error as NodeJS.ErrnoException)?.code === `EXDEV`)
+        crossDevice = true;
+
+      // No file is left in the destination (empty folders may be); what went into the store is complete, and
+      // stays there
+      undo(createdFiles, createdDirs, dstDir);
       refusal = `${(error as Error)?.message ?? error}`;
       return false;
     } finally {
@@ -965,6 +996,11 @@ function materializerWorker(parentPort: import('worker_threads').MessagePort, fs
     if (refusal !== null) {
       response.refusal = refusal;
       refusal = null;
+    }
+
+    if (crossDevice) {
+      response.crossDevice = true;
+      crossDevice = false;
     }
 
     parentPort.postMessage(response);

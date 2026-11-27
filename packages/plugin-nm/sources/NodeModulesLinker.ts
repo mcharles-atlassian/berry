@@ -257,14 +257,15 @@ class NodeModulesInstaller implements Installer {
     });
 
     let preinstallState = await installProfile.span(`nm.findInstallState`, () => findInstallState(this.opts.project));
-    const nmModeSetting = this.opts.project.configuration.get(`nmMode`);
+    // The mode this install can use, which is what the state file of an earlier install recorded
+    const usableNmMode = getUsableNmMode(this.opts.project);
     installProfile.note(`nm.preinstallState`, preinstallState === null ? `missing` : preinstallState.nmMode);
 
     // Remove build state as well, to force rebuild of all the packages
-    if (preinstallState === null || nmModeSetting !== preinstallState.nmMode) {
+    if (preinstallState === null || usableNmMode !== preinstallState.nmMode) {
       this.opts.project.storedBuildState.clear();
 
-      preinstallState = {locatorMap: new Map(), binSymlinks: new Map(), locationTree: new Map(), nmMode: nmModeSetting, mtimeMs: 0};
+      preinstallState = {locatorMap: new Map(), binSymlinks: new Map(), locationTree: new Map(), nmMode: usableNmMode, mtimeMs: 0};
     }
 
     const hoistingLimitsByCwd = new Map(this.opts.project.workspaces.map(workspace => {
@@ -1490,7 +1491,7 @@ const copyPromise = async (dstDir: PortablePath, srcDir: PortablePath, {baseFs, 
     const indexPath = getStoreIndexPath(globalHardlinksStore, packageChecksum);
     const archivePath = getArchivePart(srcDir, `.zip`);
     const prefix = archivePath !== null ? srcDir.substring(archivePath.length).replace(/^\/+|\/+$/g, ``) : ``;
-    if (archivePath !== null && prefix !== `` && !xfs.existsSync(indexPath)) {
+    if (!materializer.storeOnAnotherDevice && archivePath !== null && prefix !== `` && !xfs.existsSync(indexPath)) {
       const stored = await installProfile.time(`nm.copy.storedByWorker`, () => materializer.storeFromArchive({
         archivePath: npath.fromPortablePath(archivePath),
         prefix,
@@ -1503,6 +1504,13 @@ const copyPromise = async (dstDir: PortablePath, srcDir: PortablePath, {baseFs, 
         installProfile.count(`nm.copy.storedByWorker`);
         return;
       }
+    }
+
+    // A link failed because the store is on another filesystem (two mounts of one device, which the check
+    // before the install can't tell apart): nothing can be linked from it, and the install goes on as
+    // hardlinks-local
+    if (materializer.storeOnAnotherDevice) {
+      nmMode.value = NodeModulesMode.HARDLINKS_LOCAL;
     }
   }
 
@@ -1877,10 +1885,11 @@ const areRealLocatorsEqual = (locatorKey1?: LocatorKey, locatorKey2?: LocatorKey
  * the install inputs changed since that install.
  */
 export async function isNodeModulesUpToDate(project: Project): Promise<boolean> {
-  const nmModeSetting = project.configuration.get(`nmMode`);
+  // A tree written as hardlinks-local because the store is on another filesystem is the tree this setting gives
+  const usableNmMode = getUsableNmMode(project);
 
   const preinstallState = await installProfile.span(`nm.upToDate.findInstallState`, () => findInstallState(project));
-  if (preinstallState === null || preinstallState.nmMode !== nmModeSetting)
+  if (preinstallState === null || preinstallState.nmMode !== usableNmMode)
     return false;
 
   // node_modules and the install state are written separately (an install may stop in between, and CI may restore
@@ -1940,6 +1949,38 @@ const getLocationPackageRoot = (targetPath: PortablePath): PortablePath => {
 
 function getGlobalHardlinksStorePath(configuration: Configuration) {
   return ppath.join(getGlobalHardlinksStore(configuration), `v1` as Filename);
+}
+
+/**
+ * The link mode an install can use. hardlinks-global needs the store and the
+ * project on one filesystem: across two devices no file of the store can be
+ * linked into node_modules, so the install works as hardlinks-local, and that
+ * is what its state file records. Knowing this before the install starts
+ * means that no package is tried against the store, and that the next
+ * install finds the mode it expects instead of writing the tree again.
+ *
+ * Two mounts of one device look the same here although links between them
+ * fail too; there the first failed link switches the mode, as it always did.
+ */
+function getUsableNmMode(project: Project): NodeModulesMode {
+  const nmModeSetting = project.configuration.get(`nmMode`);
+  if (nmModeSetting !== NodeModulesMode.HARDLINKS_GLOBAL)
+    return nmModeSetting;
+
+  try {
+    // The store, or the closest folder above it that exists
+    let storeDir = getGlobalHardlinksStorePath(project.configuration);
+    while (!xfs.existsSync(storeDir) && ppath.dirname(storeDir) !== storeDir)
+      storeDir = ppath.dirname(storeDir);
+
+    if (xfs.statSync(storeDir).dev !== xfs.statSync(project.cwd).dev) {
+      return NodeModulesMode.HARDLINKS_LOCAL;
+    }
+  } catch {
+    // Not knowing is not a reason to change mode
+  }
+
+  return nmModeSetting;
 }
 
 /**
@@ -2333,7 +2374,8 @@ async function persistNodeModulesWith(materializer: Materializer | null, preinst
   const progress = Report.progressViaCounter(addList.length);
   const reportedProgress = report.reportProgress(progress);
   const nmModeSetting = project.configuration.get(`nmMode`);
-  const nmMode = {value: nmModeSetting};
+  // With the store on another filesystem than the project, this is hardlinks-local from the start
+  const nmMode = {value: getUsableNmMode(project)};
   const windowsLinkType = project.configuration.get(`winLinkType`) as WindowsLinkType;
   // Started only when there is something to write; hardlinks-global keeps its store-shared inodes
   const dirCloner = process.platform === `darwin` && project.configuration.get(`nmDirClone`) && nmModeSetting !== NodeModulesMode.HARDLINKS_GLOBAL && addList.some(({linkType}) => linkType === LinkType.HARD) ? startDirCloner() : null;
