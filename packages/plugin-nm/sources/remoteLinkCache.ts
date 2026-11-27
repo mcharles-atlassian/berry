@@ -17,7 +17,8 @@ import fs                     from 'fs';
  * - it's only asked for what the local caches don't have;
  * - every exchange happens in a helper process that is killed at a deadline (`AFM_YARN_LINK_CACHE_REMOTE_TIMEOUT`,
  *   milliseconds), so a resolver, a handshake or a stale mount that hangs holds up neither the install nor the exit
- *   of this process;
+ *   of this process. What the helper is told (where the remote is, its credentials) goes through a pipe, not on
+ *   its command line;
  * - after the first exchange that goes wrong (not one that only says "not found") the remote is left alone for the
  *   rest of the install.
  *
@@ -29,9 +30,10 @@ import fs                     from 'fs';
  * only make the linker do things an install of this project could.
  *
  * These aren't `YARN_*` variables on purpose: those are settings, which are part of what decides whether an install
- * can be skipped, and where the caches come from doesn't change what gets installed. They are removed from the
- * environment once read: the installs that build scripts start are small and have no use for a remote, and the
- * scripts have no business with its credentials.
+ * can be skipped, and where the caches come from doesn't change what gets installed. They are read and removed from
+ * the environment when this module loads, which is before Yarn copies the environment for the scripts it runs: the
+ * installs that build scripts start are small and have no use for a remote, and scripts have no business with its
+ * credentials.
  */
 export type RemoteLinkCache = {
   /** The object stored under that name; null when the remote doesn't have it, can't be reached, or isn't trusted. Never throws. */
@@ -39,9 +41,19 @@ export type RemoteLinkCache = {
   /** Stores the object, when uploads are enabled. Failures are ignored. Never throws. */
   put(name: string, data: Buffer): Promise<void>;
   readonly canUpload: boolean;
+  /** Whether objects are only used when signed with the key of this machine */
+  readonly isSigned: boolean;
 };
 
 const ENV_NAME = `AFM_YARN_LINK_CACHE_REMOTE`;
+
+type Settings = {
+  location: string | undefined;
+  timeout: string | undefined;
+  upload: string | undefined;
+  authorization: string | undefined;
+  key: string | undefined;
+};
 
 const DEFAULT_TIMEOUT_MS = 2000;
 const MIN_TIMEOUT_MS = 100;
@@ -54,40 +66,37 @@ const MAX_BYTES = 32 * 1024 * 1024;
 const ENVELOPE_MAGIC = Buffer.from(`AFM-LINK-CACHE-1\n`);
 const SIGNATURE_BYTES = 64;
 
-// Exit code of the helper for an object that isn't there
+// Exit codes of the helper for an object that isn't there, and for one that is larger than allowed
 const NOT_FOUND = 44;
+const TOO_LARGE = 45;
+
+const settings: Settings = {
+  location: process.env[ENV_NAME],
+  timeout: process.env[`${ENV_NAME}_TIMEOUT`],
+  upload: process.env[`${ENV_NAME}_UPLOAD`],
+  authorization: process.env[`${ENV_NAME}_AUTHORIZATION`],
+  key: process.env[`${ENV_NAME}_KEY`],
+};
+
+for (const name of Object.keys(process.env)) {
+  if (name === ENV_NAME || name.startsWith(`${ENV_NAME}_`)) {
+    delete process.env[name];
+  }
+}
 
 let remote: RemoteLinkCache | null | undefined;
 
 export function getRemoteLinkCache(): RemoteLinkCache | null {
   if (typeof remote === `undefined`) {
-    const settings = {
-      location: process.env[ENV_NAME],
-      timeout: process.env[`${ENV_NAME}_TIMEOUT`],
-      upload: process.env[`${ENV_NAME}_UPLOAD`],
-      authorization: process.env[`${ENV_NAME}_AUTHORIZATION`],
-      key: process.env[`${ENV_NAME}_KEY`],
-    };
-
-    for (const name of Object.keys(process.env)) {
-      if (name === ENV_NAME || name.startsWith(`${ENV_NAME}_`)) {
-        delete process.env[name];
-      }
+    try {
+      remote = makeRemoteLinkCache(settings);
+    } catch {
+      remote = null;
     }
-
-    remote = makeRemoteLinkCache(settings);
   }
 
   return remote;
 }
-
-type Settings = {
-  location: string | undefined;
-  timeout: string | undefined;
-  upload: string | undefined;
-  authorization: string | undefined;
-  key: string | undefined;
-};
 
 type Keys = {verify: KeyObject, sign: KeyObject | null};
 
@@ -97,7 +106,17 @@ type Target = {url: string, authorization?: string} | {folder: string};
 // The key itself (PEM, the way a CI secret is handed over), or the path of a file that holds it
 function loadKeys(value: string): Keys | null {
   try {
-    const pem = value.includes(`-----BEGIN`) ? value.replace(/\\n/g, `\n`) : fs.readFileSync(value, `utf8`);
+    let pem: string;
+    if (value.includes(`-----BEGIN`)) {
+      pem = value.replace(/\\n/g, `\n`);
+    } else {
+      // Not something that could block (a pipe), and not something huge
+      const stats = fs.statSync(value);
+      if (!stats.isFile() || stats.size > 64 * 1024)
+        return null;
+
+      pem = fs.readFileSync(value, `utf8`);
+    }
 
     let sign: KeyObject | null = null;
     try {
@@ -202,21 +221,29 @@ function makeRemoteLinkCache(settings: Settings): RemoteLinkCache | null {
 
   return {
     canUpload,
+    isSigned: keys !== null,
 
     async get(name) {
       if (broken)
         return null;
 
       return await installProfile.time(`nm.remoteCache.get`, async () => {
-        const result = await runHelper({method: `GET`, name, maxBytes: MAX_BYTES, ...target(name)}, null, timeoutMs);
+        let result: HelperResult;
+        try {
+          result = await runHelper({method: `GET`, name, maxBytes: MAX_BYTES, ...target(name)}, null, timeoutMs);
+        } catch (error) {
+          fail(name, (error as Error).message);
+          return null;
+        }
 
-        if (result.code === NOT_FOUND) {
+        // An object that is too large is one this machine has no use for; the remote itself is fine
+        if (result.code === NOT_FOUND || result.code === TOO_LARGE || (result.code === 0 && result.output.length > MAX_BYTES)) {
           installProfile.count(`nm.remoteCache.miss`);
           return null;
         }
 
-        if (result.code !== 0 || result.output.length > MAX_BYTES) {
-          fail(name, result.code === 0 ? `too large` : result.reason);
+        if (result.code !== 0) {
+          fail(name, result.reason);
           return null;
         }
 
@@ -236,14 +263,18 @@ function makeRemoteLinkCache(settings: Settings): RemoteLinkCache | null {
         return;
 
       await installProfile.time(`nm.remoteCache.put`, async () => {
-        const body = keys !== null ? seal(name, data, keys.sign!) : data;
-        const result = await runHelper({method: `PUT`, name, maxBytes: MAX_BYTES, ...target(name)}, body, Math.min(timeoutMs * UPLOAD_TIMEOUT_FACTOR, MAX_TIMEOUT_MS));
+        try {
+          const body = keys !== null ? seal(name, data, keys.sign!) : data;
+          const result = await runHelper({method: `PUT`, name, maxBytes: MAX_BYTES, ...target(name)}, body, Math.min(timeoutMs * UPLOAD_TIMEOUT_FACTOR, MAX_TIMEOUT_MS));
 
-        if (result.code === 0) {
-          installProfile.count(`nm.remoteCache.uploaded`);
-          installProfile.count(`nm.remoteCache.uploadedBytes`, body.length);
-        } else {
-          fail(name, result.reason);
+          if (result.code === 0) {
+            installProfile.count(`nm.remoteCache.uploaded`);
+            installProfile.count(`nm.remoteCache.uploadedBytes`, body.length);
+          } else {
+            fail(name, result.reason);
+          }
+        } catch (error) {
+          fail(name, (error as Error).message);
         }
       });
     },
@@ -254,11 +285,17 @@ type HelperResult = {code: number | null, output: Buffer, reason: string};
 
 /**
  * Runs one exchange with the remote in a process of its own, and gives up on it at the deadline: the process is
- * killed, and whether it dies or not (one stuck in a stale mount doesn't) it's no longer waited for.
+ * killed, and whether it dies or not (one stuck in a stale mount doesn't) it's no longer waited for. Never rejects.
+ *
+ * The helper reads what to do from its input (one line, then what to store if anything) and writes the object it
+ * fetched to a pipe of its own, so that neither shows on a command line nor mixes with what a preloaded module
+ * might print.
  */
 function runHelper(spec: Record<string, unknown>, body: Buffer | null, timeoutMs: number) {
   return new Promise<HelperResult>(resolve => {
     let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
     const finish = (result: HelperResult) => {
       if (settled)
         return;
@@ -268,66 +305,78 @@ function runHelper(spec: Record<string, unknown>, body: Buffer | null, timeoutMs
       resolve(result);
     };
 
-    const chunks: Array<Buffer> = [];
-    let size = 0;
-    let reason = ``;
+    try {
+      const chunks: Array<Buffer> = [];
+      let size = 0;
+      let reason = ``;
 
-    const child = spawn(process.execPath, [`-e`, HELPER_SOURCE, JSON.stringify(spec)], {stdio: [`pipe`, `pipe`, `pipe`], windowsHide: true});
+      const child = spawn(process.execPath, [`-e`, HELPER_SOURCE], {stdio: [`pipe`, `ignore`, `pipe`, `pipe`], windowsHide: true});
+      const [input, , errors, output] = child.stdio;
 
-    const timer = setTimeout(() => {
-      try {
-        child.kill(`SIGKILL`);
-      } catch {}
+      timer = setTimeout(() => {
+        try {
+          child.kill(`SIGKILL`);
+        } catch {}
 
-      child.stdin?.destroy();
-      child.stdout?.destroy();
-      child.stderr?.destroy();
-      child.unref();
+        input?.destroy();
+        errors?.destroy();
+        output?.destroy();
+        child.unref();
 
-      finish({code: null, output: Buffer.alloc(0), reason: `timed out`});
-    }, timeoutMs);
+        finish({code: null, output: Buffer.alloc(0), reason: `timed out`});
+      }, timeoutMs);
 
-    child.on(`error`, error => {
-      finish({code: null, output: Buffer.alloc(0), reason: error.message});
-    });
+      child.on(`error`, error => {
+        finish({code: null, output: Buffer.alloc(0), reason: error.message});
+      });
 
-    child.stdout!.on(`data`, (chunk: Buffer) => {
-      size += chunk.length;
-      // One more chunk than allowed is kept, to tell "too large" from "as large as allowed"
-      if (size - chunk.length <= MAX_BYTES) {
-        chunks.push(chunk);
+      if (!input || !errors || !output) {
+        finish({code: null, output: Buffer.alloc(0), reason: `the helper could not be started`});
+        return;
       }
-    });
 
-    child.stderr!.on(`data`, (chunk: Buffer) => {
-      if (reason.length < 500) {
-        reason += chunk.toString();
-      }
-    });
+      output.on(`data`, (chunk: Buffer) => {
+        size += chunk.length;
+        // One more chunk than allowed is kept, to tell "too large" from "as large as allowed"
+        if (size - chunk.length <= MAX_BYTES) {
+          chunks.push(chunk);
+        }
+      });
 
-    // The helper may be gone before it read what it was sent
-    child.stdin!.on(`error`, () => {});
-    child.stdout!.on(`error`, () => {});
-    child.stderr!.on(`error`, () => {});
+      errors.on(`data`, (chunk: Buffer) => {
+        if (reason.length < 500) {
+          reason += chunk.toString();
+        }
+      });
 
-    child.on(`close`, code => {
-      finish({code, output: Buffer.concat(chunks), reason: reason.trim().slice(0, 500) || `exit code ${code}`});
-    });
+      // The helper may be gone before it read what it was sent
+      input.on(`error`, () => {});
+      output.on(`error`, () => {});
+      errors.on(`error`, () => {});
 
-    child.stdin!.end(body ?? undefined);
+      child.on(`close`, code => {
+        finish({code, output: Buffer.concat(chunks), reason: reason.trim().slice(0, 500) || `exit code ${code}`});
+      });
+
+      // The helper keeps a margin over this deadline for itself, in case this process is gone by then
+      (input as NodeJS.WritableStream).write(`${JSON.stringify({...spec, timeoutMs})}\n`);
+      (input as NodeJS.WritableStream).end(body ?? undefined);
+    } catch (error) {
+      finish({code: null, output: Buffer.alloc(0), reason: (error as Error).message});
+    }
   });
 }
 
 /**
- * The helper: `node -e <this> <spec>`. GET writes the object to its output; PUT stores what it's sent. It exits
- * with 0, with 44 when the object isn't there, and with 1 (and a reason on its error output) for anything else.
- * It only uses what comes with Node, and has no deadline of its own: the process that started it has one.
+ * The helper: `node -e <this>`. Its input starts with a line that says what to do; GET writes the object to file
+ * descriptor 3, PUT stores the rest of the input. It exits with 0, with 44 when the object isn't there, with 45 when
+ * it's larger than allowed, and with 1 (and a reason on its error output) for anything else. It only uses what
+ * comes with Node. The process that started it kills it at the deadline; should that process be gone, it gives up by
+ * itself a little later.
  */
 const HELPER_SOURCE = `
 const fs = require('fs');
 const path = require('path');
-
-const spec = JSON.parse(process.argv[1]);
 
 const fail = reason => {
   process.stderr.write(String(reason).slice(0, 400), () => process.exit(1));
@@ -337,8 +386,10 @@ process.on('uncaughtException', error => fail(error && error.message));
 process.on('unhandledRejection', error => fail(error && error.message));
 
 const done = (code, output) => {
-  if (output) {
-    process.stdout.write(output, () => process.exit(code));
+  if (output && output.length > 0) {
+    const pipe = new (require('net').Socket)({fd: 3, readable: false, writable: true});
+    pipe.on('error', error => fail(error && error.message));
+    pipe.end(output, () => process.exit(code));
   } else {
     process.exit(code);
   }
@@ -351,7 +402,9 @@ const readInput = () => new Promise((resolve, reject) => {
   process.stdin.on('end', () => resolve(Buffer.concat(chunks)));
 });
 
-async function folder() {
+let spec;
+
+async function folder(body) {
   const target = path.join(spec.folder, spec.name);
 
   if (spec.method === 'GET') {
@@ -368,12 +421,11 @@ async function folder() {
     if (!stats.isFile())
       throw new Error('not a regular file');
     if (stats.size > spec.maxBytes)
-      throw new Error('too large');
+      return done(${TOO_LARGE});
 
     return done(0, fs.readFileSync(target));
   }
 
-  const body = await readInput();
   const tmp = target + '.' + process.pid + '.tmp';
   fs.mkdirSync(path.dirname(target), {recursive: true});
   try {
@@ -400,7 +452,8 @@ function request(method, url, headers, body) {
       res.on('data', chunk => {
         size += chunk.length;
         if (size > spec.maxBytes) {
-          req.destroy(new Error('too large'));
+          resolve({status: res.statusCode, tooLarge: true});
+          req.destroy();
         } else {
           chunks.push(chunk);
         }
@@ -421,7 +474,7 @@ function request(method, url, headers, body) {
   });
 }
 
-async function web() {
+async function web(body) {
   const base = new URL(spec.url);
 
   // Credentials are for the remote itself, not for wherever it redirects to
@@ -433,7 +486,7 @@ async function web() {
       const res = await request('GET', url, headersFor(url));
 
       if (res.status === 200)
-        return done(0, res.body);
+        return done(res.tooLarge ? ${TOO_LARGE} : 0, res.body);
 
       // Not there, or not for us: what every miss looks like
       if (res.status === 404 || res.status === 410 || res.status === 403)
@@ -450,7 +503,6 @@ async function web() {
     }
   }
 
-  const body = await readInput();
   const res = await request('PUT', base, {...headersFor(base), 'content-type': 'application/octet-stream', 'content-length': String(body.length)}, body);
   if (res.status < 200 || res.status >= 300)
     throw new Error('HTTP ' + res.status);
@@ -458,5 +510,13 @@ async function web() {
   return done(0);
 }
 
-(spec.folder ? folder() : web()).catch(error => fail(error && error.message));
+readInput().then(input => {
+  const end = input.indexOf(10);
+  spec = JSON.parse(input.subarray(0, end === -1 ? input.length : end).toString());
+
+  setTimeout(() => fail('timed out'), spec.timeoutMs + 2000);
+
+  const body = end === -1 ? Buffer.alloc(0) : input.subarray(end + 1);
+  return spec.folder ? folder(body) : web(body);
+}).catch(error => fail(error && error.message));
 `;

@@ -711,15 +711,13 @@ function getTreeCache({hoistingLimitsByCwd, selfReferencesByCwd, project, packag
   const projectCwd = project.cwd;
   const cacheFolder = project.configuration.get(`cacheFolder`);
 
-  // The cache folder first: it can be inside the project (it is when the global cache is off), and a package is at
-  // the same place in it wherever it is
   const encodePath = (p: string) => {
-    if (p.startsWith(cacheFolder) && p[cacheFolder.length] === ppath.sep)
-      return `C:${p.substring(cacheFolder.length)}`;
     if (p === projectCwd)
       return `P:`;
     if (p.startsWith(projectCwd) && p[projectCwd.length] === ppath.sep)
       return `P:${p.substring(projectCwd.length)}`;
+    if (p.startsWith(cacheFolder) && p[cacheFolder.length] === ppath.sep)
+      return `C:${p.substring(cacheFolder.length)}`;
 
     return p;
   };
@@ -872,9 +870,11 @@ function rejectRemoteTree(treeCache: TreeCache) {
  * entry for entry, a tree the hoister's last step could have written for this install:
  * - it starts with the project, mapped onto itself;
  * - every other package is one of this install, with the link type and the location this install has for it;
- * - it sits at `<parent>/node_modules/<name>`, where the parent is the project, a workspace or another linked folder
- *   of the project, or a package copy listed before it. Nothing sits below a link, and no two entries share a path,
- *   whatever the case of its letters;
+ * - it sits at `<parent>/node_modules/<name>`, where the name is one under which a package of this install depends
+ *   on it (its own, or an alias; never a name the linker uses itself, like `.bin`), and the parent is the project,
+ *   a workspace or a portal inside the project, or a package copy listed before it. Nothing sits below a link, and
+ *   no two entries share a path, whatever the case of its letters;
+ * - there aren't far more entries than this install has packages;
  * - the folder entries are rebuilt here from the packages, in the order the hoister adds them, and the whole list
  *   has to come out identical to the one received.
  *
@@ -897,16 +897,33 @@ function getCanonicalRemoteTree(data: Buffer, {key, encodePath}: TreeCache, {pro
   const isPlainName = (value: string) => value.length > 0 && value !== `.` && value !== `..` && !/[\\/\0-\x1f]/.test(value);
   const isPlainText = (value: unknown): value is string => typeof value === `string` && !/[\0-\x1f]/.test(value);
 
-  // The link type and the target the hoister gives each package of this install (see `getTargetLocatorPath`)
-  const knownPackages = new Map<string, {linkType: string, target: string}>();
+  // The link type and the target the hoister gives each package of this install (see `getTargetLocatorPath`), and
+  // the names under which the packages of this install depend on it
+  const knownPackages = new Map<string, {linkType: string, target: string, isPortal: boolean, names: Set<string>}>();
+  let packageCount = 0;
   for (const {pkg, pnpNode} of packages) {
     const location = npath.toPortablePath(pnpNode.packageLocation);
 
+    packageCount += 1;
     knownPackages.set(`${structUtils.stringifyIdent(pkg)}@${pkg.reference}`, {
       linkType: pnpNode.linkType,
       target: encodePath(structUtils.isVirtualLocator(pkg) ? VirtualFS.resolveVirtual(location) : location),
+      isPortal: structUtils.ensureDevirtualizedLocator(pkg).reference.startsWith(`portal:`),
+      names: new Set(),
     });
   }
+
+  for (const {pnpNode} of packages) {
+    for (const [name, target] of pnpNode.packageDependencies) {
+      if (target !== null) {
+        knownPackages.get(Array.isArray(target) ? `${target[0]}@${target[1]}` : `${name}@${target}`)?.names.add(name);
+      }
+    }
+  }
+
+  // A tree lists each package a few times at most; one that lists them far more often only costs time
+  if (parsed.nodes.length > 8 * packageCount + 256)
+    return null;
 
   const nodes: Array<SerializedTreeNode> = [];
   const nodesByLocation = new Map<string, SerializedTreeNode>();
@@ -982,13 +999,19 @@ function getCanonicalRemoteTree(data: Buffer, {key, encodePath}: TreeCache, {pro
     if (!parents.has(parent) || nameParts.length > 2 || !nameParts.every(isPlainName) || nameParts[0].startsWith(`@`) !== isScoped || nameParts[0] === `@`)
       return null;
 
+    // The name has to be one this install knows the package under. That also keeps entries away from the names
+    // the linker uses in a node_modules folder, and from names a filesystem would take for another entry's.
+    if (!known.names.has(nameParts.join(`/`)))
+      return null;
+
     if (!addNode(packageNode))
       return null;
 
-    // Where the dependencies that aren't hoisted any higher go: into a copy, or into the folder a link points to
+    // Where the dependencies that aren't hoisted any higher go: into a copy, or into the folder of a portal (the
+    // workspaces are in already, and the other links have no dependencies)
     if (linkType === LinkType.HARD) {
       parents.add(location);
-    } else if (target.startsWith(`P:`)) {
+    } else if (known.isPortal && target.startsWith(`P:`)) {
       parents.add(withoutTrailingSlash(target));
     }
 
@@ -1177,8 +1200,8 @@ class PackageDataCache {
 
     // A binary is linked as `.bin/<name>` to `<package>/<path>`: the name has to be a file name, and the path has to
     // stay inside the package
-    const isFileName = (value: string) => value.length > 0 && value !== `.` && value !== `..` && !/[\\/\0-\x1f]/.test(value);
-    const isConfinedPath = (value: string) => value.length > 0 && !/[\0-\x1f]/.test(value) && !ppath.isAbsolute(value as PortablePath) && !/^[a-zA-Z]:/.test(value) && !value.split(/[\\/]/).includes(`..`);
+    const isFileName = (value: string) => value.length > 0 && value.length <= 214 && value !== `.` && value !== `..` && !/[\\/\0-\x1f]/.test(value);
+    const isConfinedPath = (value: string) => value.length > 0 && value.length <= 1024 && !/[\0-\x1f]/.test(value) && !ppath.isAbsolute(value as PortablePath) && !/^[a-zA-Z]:/.test(value) && !value.split(/[\\/]/).includes(`..`);
     const isConfinedBin = ([name, target]: [string, string]) => isFileName(name) && isConfinedPath(target);
     // The only scripts the linker keeps (see `makeCustomPackageData`)
     const isBuildScript = ([name]: [string, string]) => name === `preinstall` || name === `install` || name === `postinstall`;
@@ -1190,7 +1213,7 @@ class PackageDataCache {
       if (entry === 0) {
         entries.set(checksum, entry);
       } else if (Array.isArray(entry) && entry.length === 3 && (entry[0] === 0 || entry[0] === 1) && isPairList(entry[1]) && isPairList(entry[2])) {
-        if (!fromRemote || ((entry[1] as Array<[string, string]>).every(isConfinedBin) && (entry[2] as Array<[string, string]>).every(isBuildScript))) {
+        if (!fromRemote || (entry[1].length <= 1000 && (entry[1] as Array<[string, string]>).every(isConfinedBin) && entry[2].length <= 3 && (entry[2] as Array<[string, string]>).every(isBuildScript))) {
           entries.set(checksum, entry as PackageDataCacheEntry);
         }
       }
@@ -1212,8 +1235,10 @@ class PackageDataCache {
    * Returns whether it added anything.
    */
   async fetchRemote() {
+    // Unlike a tree, what a remote says about packages can't be checked without opening their archives, which is
+    // the work it saves; and it ends up in the install state. So it's only taken from someone who signed it.
     const remote = this.remote;
-    if (remote === null)
+    if (remote === null || !remote.isSigned)
       return false;
 
     this.remoteFetch ??= (async () => {
@@ -1258,7 +1283,7 @@ class PackageDataCache {
    */
   async upload(packageData: Map<string, CustomPackageData>) {
     const remote = this.remote;
-    if (remote === null || !remote.canUpload || this.learned === 0)
+    if (remote === null || !remote.isSigned || !remote.canUpload || this.learned === 0)
       return;
 
     const merged = new Map(this.remoteEntries);
