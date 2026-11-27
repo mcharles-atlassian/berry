@@ -257,12 +257,12 @@ class NodeModulesInstaller implements Installer {
     });
 
     let preinstallState = await installProfile.span(`nm.findInstallState`, () => findInstallState(this.opts.project));
-    // The mode this install can use, which is what the state file of an earlier install recorded
+    // The mode this install can use; a tree that an earlier install wrote in it is this install's starting point
     const usableNmMode = getUsableNmMode(this.opts.project);
     installProfile.note(`nm.preinstallState`, preinstallState === null ? `missing` : preinstallState.nmMode);
 
     // Remove build state as well, to force rebuild of all the packages
-    if (preinstallState === null || usableNmMode !== preinstallState.nmMode) {
+    if (preinstallState === null || !isRecordedNmModeCurrent(this.opts.project, preinstallState.nmMode)) {
       this.opts.project.storedBuildState.clear();
 
       preinstallState = {locatorMap: new Map(), binSymlinks: new Map(), locationTree: new Map(), nmMode: usableNmMode, mtimeMs: 0};
@@ -1886,10 +1886,8 @@ const areRealLocatorsEqual = (locatorKey1?: LocatorKey, locatorKey2?: LocatorKey
  */
 export async function isNodeModulesUpToDate(project: Project): Promise<boolean> {
   // A tree written as hardlinks-local because the store is on another filesystem is the tree this setting gives
-  const usableNmMode = getUsableNmMode(project);
-
   const preinstallState = await installProfile.span(`nm.upToDate.findInstallState`, () => findInstallState(project));
-  if (preinstallState === null || preinstallState.nmMode !== usableNmMode)
+  if (preinstallState === null || !isRecordedNmModeCurrent(project, preinstallState.nmMode))
     return false;
 
   // node_modules and the install state are written separately (an install may stop in between, and CI may restore
@@ -1973,7 +1971,12 @@ function getUsableNmMode(project: Project): NodeModulesMode {
     while (!xfs.existsSync(storeDir) && ppath.dirname(storeDir) !== storeDir)
       storeDir = ppath.dirname(storeDir);
 
-    if (xfs.statSync(storeDir).dev !== xfs.statSync(project.cwd).dev) {
+    // The links go into node_modules, which can be a symlink or a mount of its own; until it exists, it is going
+    // to be a folder of the project
+    const nmDir = ppath.join(project.cwd, NODE_MODULES);
+    const linkDir = xfs.existsSync(nmDir) ? nmDir : project.cwd;
+
+    if (xfs.statSync(storeDir).dev !== xfs.statSync(linkDir).dev) {
       return NodeModulesMode.HARDLINKS_LOCAL;
     }
   } catch {
@@ -1981,6 +1984,18 @@ function getUsableNmMode(project: Project): NodeModulesMode {
   }
 
   return nmModeSetting;
+}
+
+/**
+ * Whether the mode an earlier install recorded in its state file is one this
+ * install continues from: the mode of the settings, as always, or the mode
+ * this install can use. A tree recorded as hardlinks-global that was put on a
+ * filesystem its store isn't on (restored from a cache, say) is kept, as it
+ * always was; so is a tree an install had to write as hardlinks-local for
+ * that reason. Anything else is a change of mode, and a new tree.
+ */
+function isRecordedNmModeCurrent(project: Project, recordedNmMode: NodeModulesMode) {
+  return recordedNmMode === project.configuration.get(`nmMode`) || recordedNmMode === getUsableNmMode(project);
 }
 
 /**

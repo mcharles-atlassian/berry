@@ -70,8 +70,11 @@ export class Materializer {
       worker.on(`message`, ({id, done, error, profile, refusal, crossDevice}: MaterializerResponse) => {
         slot.pending.delete(id);
 
-        if (crossDevice)
+        // Shows in the install profile too: nothing else tells these packages from plain hardlinks-local ones
+        if (crossDevice) {
           this.storeOnAnotherDevice = true;
+          installProfile.count(`nm.worker.crossDevice`);
+        }
 
         // Shows in the install profile: a store that keeps refusing packages would otherwise only look slow
         if (typeof refusal !== `undefined`) {
