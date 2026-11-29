@@ -1,8 +1,8 @@
-import {installProfile}       from '@yarnpkg/core';
-import {npath, ppath}         from '@yarnpkg/fslib';
-import {spawn}                from 'child_process';
-import crypto, {KeyObject}    from 'crypto';
-import fs                     from 'fs';
+import {installProfile}    from '@yarnpkg/core';
+import {npath, ppath}      from '@yarnpkg/fslib';
+import {spawn}             from 'child_process';
+import crypto, {KeyObject} from 'crypto';
+import fs                  from 'fs';
 
 /**
  * A remote for the two caches the linker keeps in the global folder: the node_modules tree of a dependency graph
@@ -370,7 +370,11 @@ function runHelper(spec: Record<string, unknown>, body: Buffer | null, timeoutMs
 
       // The helper keeps a margin over this deadline for itself, in case this process is gone by then
       (input as NodeJS.WritableStream).write(`${JSON.stringify({...spec, timeoutMs})}\n`);
-      (input as NodeJS.WritableStream).end(body ?? undefined);
+      if (body) {
+        (input as NodeJS.WritableStream).end(body);
+      } else {
+        (input as NodeJS.WritableStream).end();
+      }
     } catch (error) {
       finish({code: null, output: Buffer.alloc(0), reason: (error as Error).message});
     }

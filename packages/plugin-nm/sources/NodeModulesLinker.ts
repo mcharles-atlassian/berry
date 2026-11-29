@@ -864,6 +864,16 @@ function rejectRemoteTree(treeCache: TreeCache) {
   } catch {}
 }
 
+// Whether a string holds a control character (U+0000 to U+001F). None belongs in a name or a path the linker is
+// told to create
+function hasControlCharacter(value: string) {
+  for (let t = 0; t < value.length; t++)
+    if (value.charCodeAt(t) <= 0x1f)
+      return true;
+
+  return false;
+}
+
 /**
  * A tree from the local cache was written by an install of this machine. One from a remote wasn't, and the linker
  * creates, replaces and removes whatever a tree says, through links too. So a remote tree is only used when it is,
@@ -894,8 +904,8 @@ function getCanonicalRemoteTree(data: Buffer, {key, encodePath}: TreeCache, {pro
     return null;
 
   const withoutTrailingSlash = (p: string) => p.endsWith(`/`) ? p.slice(0, -1) : p;
-  const isPlainName = (value: string) => value.length > 0 && value !== `.` && value !== `..` && !/[\\/\0-\x1f]/.test(value);
-  const isPlainText = (value: unknown): value is string => typeof value === `string` && !/[\0-\x1f]/.test(value);
+  const isPlainName = (value: string) => value.length > 0 && value !== `.` && value !== `..` && !/[\\/]/.test(value) && !hasControlCharacter(value);
+  const isPlainText = (value: unknown): value is string => typeof value === `string` && !hasControlCharacter(value);
 
   // The link type and the target the hoister gives each package of this install (see `getTargetLocatorPath`), and
   // the names under which the packages of this install depend on it
@@ -1009,11 +1019,10 @@ function getCanonicalRemoteTree(data: Buffer, {key, encodePath}: TreeCache, {pro
 
     // Where the dependencies that aren't hoisted any higher go: into a copy, or into the folder of a portal (the
     // workspaces are in already, and the other links have no dependencies)
-    if (linkType === LinkType.HARD) {
+    if (linkType === LinkType.HARD)
       parents.add(location);
-    } else if (known.isPortal && target.startsWith(`P:`)) {
+    else if (known.isPortal && target.startsWith(`P:`))
       parents.add(withoutTrailingSlash(target));
-    }
 
     // The folders between the first node_modules and the package, as `populateNodeModulesTree` records them
     const segments = location.split(`/`);
@@ -1210,8 +1219,8 @@ class PackageDataCache {
 
     // A binary is linked as `.bin/<name>` to `<package>/<path>`: the name has to be a file name, and the path has to
     // stay inside the package
-    const isFileName = (value: string) => value.length > 0 && value.length <= 214 && value !== `.` && value !== `..` && !/[\\/\0-\x1f]/.test(value);
-    const isConfinedPath = (value: string) => value.length > 0 && value.length <= 1024 && !/[\0-\x1f]/.test(value) && !ppath.isAbsolute(value as PortablePath) && !/^[a-zA-Z]:/.test(value) && !value.split(/[\\/]/).includes(`..`);
+    const isFileName = (value: string) => value.length > 0 && value.length <= 214 && value !== `.` && value !== `..` && !/[\\/]/.test(value) && !hasControlCharacter(value);
+    const isConfinedPath = (value: string) => value.length > 0 && value.length <= 1024 && !hasControlCharacter(value) && !ppath.isAbsolute(value as PortablePath) && !/^[a-zA-Z]:/.test(value) && !value.split(/[\\/]/).includes(`..`);
     const isConfinedBin = ([name, target]: [string, string]) => isFileName(name) && isConfinedPath(target);
     // The only scripts the linker keeps (see `makeCustomPackageData`)
     const isBuildScript = ([name]: [string, string]) => name === `preinstall` || name === `install` || name === `postinstall`;
