@@ -373,6 +373,11 @@ export const coreDefinitions: {[coreSettingName: string]: SettingsDefinition} = 
     type: SettingsType.BOOLEAN,
     default: true,
   },
+  enablePeerWarningsOnInstall: {
+    description: `If false, installs don't compute or report peer dependency warnings (\`yarn explain peer-requirements\` still does)`,
+    type: SettingsType.BOOLEAN,
+    default: true,
+  },
   supportedArchitectures: {
     description: `Architectures that Yarn will fetch and inject into the resolver`,
     type: SettingsType.SHAPE,
@@ -690,6 +695,7 @@ export interface ConfigurationValueMap {
   defaultLanguageName: string;
   defaultProtocol: string;
   enableTransparentWorkspaces: boolean;
+  enablePeerWarningsOnInstall: boolean;
   supportedArchitectures: miscUtils.ToMapValue<SupportedArchitectures>;
 
   enableMirror: boolean;
