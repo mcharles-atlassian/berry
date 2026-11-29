@@ -1571,7 +1571,15 @@ describe(`Node_Modules`, () => {
           await expect(xfs.readJsonPromise(manifestPath)).resolves.toHaveProperty([`bin`, `has-bin-entries`]);
         }
 
-        // Both packages were eventually read from the store
+        // What the linker needs from both packages was remembered when their archives were first read (by
+        // checksum, in the global folder), so the store wasn't asked
+        await expect(countPackageDataFiles()).resolves.toEqual(0);
+
+        // Without that file, as on a machine whose global folder only kept the store, both packages are read
+        // from the store, which is intact again by now, and the store notes what it found
+        await xfs.removePromise(ppath.join(path, `.yarn/global/nm-package-data-v1.json` as PortablePath));
+        await reinstall();
+        await expect(xfs.existsPromise(binPath)).resolves.toEqual(true);
         await expect(countPackageDataFiles()).resolves.toEqual(2);
       },
     ),
