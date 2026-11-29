@@ -1109,6 +1109,11 @@ export class Project {
       peerWarnings,
       peerRequirementNodes,
 
+      // Installs can skip the records behind peer dependency warnings; anything
+      // that goes through the lockfile-only resolution (such as `yarn explain
+      // peer-requirements`) always gets them
+      skipPeerWarnings: !opts.lockfileOnly && !this.configuration.get(`enablePeerWarningsOnInstall`),
+
       allDescriptors,
       allResolutions,
       allPackages,
@@ -2453,6 +2458,7 @@ function applyVirtualResolutionMutations({
   peerWarnings = [],
   peerRequirementNodes = new Map(),
   volatileDescriptors = new Set(),
+  skipPeerWarnings = false,
 }: {
   project: Project;
 
@@ -2466,6 +2472,7 @@ function applyVirtualResolutionMutations({
   peerWarnings?: Project[`peerWarnings`];
   peerRequirementNodes?: Project[`peerRequirementNodes`];
   volatileDescriptors?: Set<DescriptorHash>;
+  skipPeerWarnings?: boolean;
 }) {
   const virtualStack = new Map<LocatorHash, number>();
   const resolutionStack: Array<Locator> = [];
@@ -2831,6 +2838,11 @@ function applyVirtualResolutionMutations({
     volatileDescriptors.delete(workspace.anchoredDescriptor.descriptorHash);
     resolvePeerDependencies(workspace.anchoredDescriptor, locator, new Map(), {top: locator.locatorHash, optional: false});
   }
+
+  // Everything below only feeds peer dependency warnings (`peerRequirements` and
+  // `peerWarnings`); nothing in the resolution depends on it
+  if (skipPeerWarnings)
+    return;
 
   for (const requirement of peerRequirementNodes.values()) {
     // Only generate warnings on root requirements
