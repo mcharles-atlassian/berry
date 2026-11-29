@@ -1,6 +1,6 @@
-import {Configuration} from '@yarnpkg/core';
-import {NativePath}    from '@yarnpkg/fslib';
-import {Worker}        from 'worker_threads';
+import {Configuration, installProfile} from '@yarnpkg/core';
+import {NativePath}                    from '@yarnpkg/fslib';
+import {Worker}                        from 'worker_threads';
 
 /**
  * Writing a package into node_modules takes one syscall per file (link,
@@ -48,14 +48,19 @@ export class Materializer {
 
   // The workers are only started once there's something for them to do
   private startWorkers() {
-    const source = `(${materializerWorker.toString()})(require('worker_threads').parentPort, require('fs'), require('path'))`;
+    const source = `(${materializerWorker.toString()})(require('worker_threads').parentPort, require('fs'), require('path'), require('worker_threads').workerData)`;
 
     for (let t = 0; t < this.size; ++t) {
-      const worker = new Worker(source, {eval: true});
+      const worker = new Worker(source, {eval: true, workerData: {profile: installProfile.enabled}});
       const slot: Materializer[`workers`][number] = {worker, pending: new Set(), error: null};
 
-      worker.on(`message`, ({id, done, error}: MaterializerResponse) => {
+      worker.on(`message`, ({id, done, error, profile}: MaterializerResponse) => {
         slot.pending.delete(id);
+
+        if (typeof profile !== `undefined`) {
+          installProfile.addOps(`worker`, profile.ops);
+          installProfile.addTime(`nm.worker.${profile.kind}`, profile.elapsed);
+        }
 
         const callbacks = this.callbacks.get(id);
         if (typeof callbacks === `undefined`)
@@ -202,6 +207,8 @@ type MaterializerResponse = {
   id: number;
   done: boolean;
   error?: {message: string, code?: string};
+  // Only when the install is profiled: what the request did, and how long the worker spent on it
+  profile?: {kind: string, elapsed: number, ops: Record<string, number>};
 };
 
 type StoreIndexEntry = {
@@ -217,7 +224,25 @@ type StoreIndexEntry = {
 };
 
 // Runs in the worker threads, from its source: it must not reference anything but its parameters
-function materializerWorker(parentPort: import('worker_threads').MessagePort, fs: typeof import('fs'), path: typeof import('path')) {
+function materializerWorker(parentPort: import('worker_threads').MessagePort, fs: typeof import('fs'), path: typeof import('path'), workerData: {profile: boolean}) {
+  // When the install is profiled, every filesystem call the worker makes is counted, and sent back with the response
+  let ops: Record<string, number> = {};
+  if (workerData.profile) {
+    fs = new Proxy(fs, {
+      get(target, property) {
+        const value = (target as any)[property];
+        if (typeof value !== `function` || typeof property !== `string`)
+          return value;
+
+        const name = property.endsWith(`Sync`) ? property.slice(0, -4) : property;
+        return (...args: Array<any>) => {
+          ops[name] = (ops[name] ?? 0) + 1;
+          return value.apply(target, args);
+        };
+      },
+    });
+  }
+
   const linkFromStore = ({dstDir, indexPath, storePath, mtimeAccuracy}: {dstDir: string, indexPath: string, storePath: string, mtimeAccuracy: number}) => {
     let entries: Array<[string, StoreIndexEntry]>;
     try {
@@ -400,6 +425,8 @@ function materializerWorker(parentPort: import('worker_threads').MessagePort, fs
   };
 
   parentPort.on(`message`, (request: MaterializerRequest) => {
+    const started = workerData.profile ? performance.now() : 0;
+
     let response: MaterializerResponse;
     try {
       if (request.kind === `store`) {
@@ -416,6 +443,11 @@ function materializerWorker(parentPort: import('worker_threads').MessagePort, fs
       }
     } catch (error) {
       response = {id: request.id, done: false, error: {message: `${(error as Error)?.message ?? error}`, code: (error as NodeJS.ErrnoException)?.code}};
+    }
+
+    if (workerData.profile) {
+      response.profile = {kind: request.kind, elapsed: performance.now() - started, ops};
+      ops = {};
     }
 
     parentPort.postMessage(response);

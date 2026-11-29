@@ -9,6 +9,8 @@ import {Configuration}                                           from './Configu
 import {MessageName}                                             from './MessageName';
 import {RefCountedCache, RefCountedCacheEntry}                   from './RefCountedCache';
 import {ReportError}                                             from './Report';
+import * as diagUtils                                            from './diagUtils';
+import * as fetchDiagnostics                                     from './fetchDiagnostics';
 import * as hashUtils                                            from './hashUtils';
 import * as miscUtils                                            from './miscUtils';
 import * as structUtils                                          from './structUtils';
@@ -83,9 +85,11 @@ export class Cache {
    */
   private cacheId = `-${randomBytes(8).toString(`hex`)}.tmp`;
 
+  private diagnosticsSeen = new Set<LocatorHash>();
+
   static async find(configuration: Configuration, {immutable, check}: {immutable?: boolean, check?: boolean} = {}) {
     const cache = new Cache(configuration.get(`cacheFolder`), {configuration, immutable, check});
-    await cache.setup();
+    await diagUtils.span(`Cache.setup`, () => cache.setup());
 
     return cache;
   }
@@ -226,6 +230,14 @@ export class Cache {
   }
 
   async fetchPackageFromCache(locator: Locator, expectedChecksum: string | null, {onHit, onMiss, loader, ...opts}: {onHit?: () => void, onMiss?: () => void, loader?: () => Promise<ZipFS>} & CacheOptions): Promise<[FakeFS<PortablePath>, () => void, string | null]> {
+    const callStart = fetchDiagnostics.now();
+    if (fetchDiagnostics.enabled) {
+      fetchDiagnostics.count(opts.skipIntegrityCheck ? `cache.calls.skipIntegrityCheck` : `cache.calls.checked`);
+      if (this.diagnosticsSeen.has(locator.locatorHash))
+        fetchDiagnostics.count(`cache.calls.repeated`);
+      this.diagnosticsSeen.add(locator.locatorHash);
+    }
+
     const mirrorPath = this.getLocatorMirrorPath(locator);
 
     const baseFs = new NodeFS();
@@ -270,8 +282,10 @@ export class Cache {
     const validateFile = async (path: PortablePath, {isColdHit, controlPath = null}: ValidateFileOptions): Promise<{isValid: boolean, hash: string | null}> => {
       // We hide the checksum if the package presence is conditional, because it becomes unreliable
       // so there is no point in computing it unless we're checking the cache
-      if (controlPath === null && opts.unstablePackages?.has(locator.locatorHash))
+      if (controlPath === null && opts.unstablePackages?.has(locator.locatorHash)) {
+        fetchDiagnostics.count(`cache.verify.unstableSkipped`);
         return {isValid: true, hash: null};
+      }
 
       const actualCacheKey = expectedChecksum && !isColdHit
         ? splitChecksumComponents(expectedChecksum).cacheKey
@@ -284,7 +298,7 @@ export class Cache {
         : null;
 
       const archiveStat = stampPath !== null
-        ? await xfs.statPromise(path, {bigint: true}).catch(() => null)
+        ? await fetchDiagnostics.time(`cache.verify.stat`, () => xfs.statPromise(path, {bigint: true}).catch(() => null))
         : null;
 
       const stamp = archiveStat !== null
@@ -292,19 +306,30 @@ export class Cache {
         : null;
 
       const isVerified = stamp !== null
-        && await xfs.readFilePromise(stampPath!, `utf8`).then(content => content === stamp, () => false);
+        && await fetchDiagnostics.time(`cache.verify.stampRead`, () => xfs.readFilePromise(stampPath!, `utf8`).then(content => content === stamp, () => false));
+
+      if (fetchDiagnostics.enabled) {
+        if (isVerified)
+          fetchDiagnostics.count(`cache.verify.stampHit`);
+        else if (stamp !== null)
+          fetchDiagnostics.count(`cache.verify.stampMiss`);
+        else if (opts.skipIntegrityCheck && expectedChecksum)
+          fetchDiagnostics.count(`cache.verify.skipped`);
+        else
+          fetchDiagnostics.count(`cache.verify.noStamp`);
+      }
 
       const actualChecksum = (!opts.skipIntegrityCheck || !expectedChecksum) && !isVerified
-        ? `${actualCacheKey}/${await hashUtils.checksumFile(path)}`
+        ? `${actualCacheKey}/${await fetchDiagnostics.time(`cache.verify.hash`, () => hashUtils.checksumFile(path))}`
         : expectedChecksum!;
 
       // Immutable caches can still be trusted from their stamps, but they don't get new ones
       if (stamp !== null && !isVerified && actualChecksum === expectedChecksum && !this.immutable) {
         const stampPathTemp = `${stampPath}${this.cacheId}` as PortablePath;
-        await xfs.mkdirPromise(ppath.dirname(stampPath!), {recursive: true})
+        await fetchDiagnostics.time(`cache.verify.stampWrite`, () => xfs.mkdirPromise(ppath.dirname(stampPath!), {recursive: true})
           .then(() => xfs.writeFilePromise(stampPathTemp, stamp))
           .then(() => xfs.renamePromise(stampPathTemp, stampPath!))
-          .catch(() => xfs.removePromise(stampPathTemp).catch(() => {}));
+          .catch(() => xfs.removePromise(stampPathTemp).catch(() => {})));
       }
 
       if (controlPath !== null) {
@@ -373,9 +398,9 @@ export class Cache {
 
     const loadPackageThroughMirror = async () => {
       if (mirrorPath === null || !(await xfs.existsPromise(mirrorPath))) {
-        const zipFs = await loader!();
+        const zipFs = await fetchDiagnostics.time(`cache.miss.loader`, () => loader!());
         const realPath = zipFs.getRealPath();
-        zipFs.saveAndClose();
+        fetchDiagnostics.timeSync(`cache.miss.saveArchive`, () => zipFs.saveAndClose());
         return {source: `loader`, path: realPath} as const;
       }
 
@@ -392,9 +417,9 @@ export class Cache {
       const {path: packagePath, source: packageSource} = await loadPackageThroughMirror();
 
       // Do this before moving the file so that we don't pollute the cache with corrupted archives
-      const {hash: checksum} = await validateFile(packagePath, {
+      const {hash: checksum} = await fetchDiagnostics.time(`cache.miss.validate`, () => validateFile(packagePath, {
         isColdHit: true,
-      });
+      }));
 
       const cachePath = this.getLocatorPath(locator, checksum);
       const copyProcess: Array<() => Promise<void>> = [];
@@ -425,7 +450,10 @@ export class Cache {
         ? mirrorPath ?? cachePath
         : cachePath;
 
-      await Promise.all(copyProcess.map(copy => copy()));
+      await fetchDiagnostics.time(`cache.miss.copy`, () => Promise.all(copyProcess.map(copy => copy())));
+
+      if (fetchDiagnostics.enabled)
+        fetchDiagnostics.count(`cache.miss.bytesWritten`, await xfs.statPromise(finalPath).then(stat => stat.size, () => 0));
 
       return [false, finalPath, checksum] as const;
     };
@@ -434,12 +462,15 @@ export class Cache {
       const mutexedLoad = async () => {
         const isUnstablePackage = opts.unstablePackages?.has(locator.locatorHash);
 
-        const tentativeCachePath = isUnstablePackage || !expectedChecksum || this.isChecksumCompatible(expectedChecksum)
+        const tentativeCachePath = fetchDiagnostics.timeSync(`cache.path`, () => isUnstablePackage || !expectedChecksum || this.isChecksumCompatible(expectedChecksum)
           ? this.getLocatorPath(locator, expectedChecksum)
-          : null;
+          : null);
+
+        if (fetchDiagnostics.enabled && tentativeCachePath !== null && this.markedFiles.has(tentativeCachePath))
+          fetchDiagnostics.count(`cache.lookup.alreadyMarked`);
 
         const cacheFileExists = tentativeCachePath !== null
-          ? this.markedFiles.has(tentativeCachePath) || await baseFs.existsPromise(tentativeCachePath)
+          ? this.markedFiles.has(tentativeCachePath) || await fetchDiagnostics.time(`cache.lookup.exists`, () => baseFs.existsPromise(tentativeCachePath))
           : false;
 
         const shouldMock = !!opts.mockedPackages?.has(locator.locatorHash) && (!this.check || !cacheFileExists);
@@ -451,6 +482,9 @@ export class Cache {
 
         if (action)
           action();
+
+        if (fetchDiagnostics.enabled)
+          fetchDiagnostics.count(shouldMock ? `cache.lookup.mocked` : isCacheHit ? `cache.lookup.hit` : `cache.lookup.miss`);
 
         if (!isCacheHit) {
           if (this.immutable && isUnstablePackage)
@@ -490,10 +524,19 @@ export class Cache {
       }
     };
 
+    if (fetchDiagnostics.enabled && this.mutexes.has(locator.locatorHash)) {
+      const mutexStart = fetchDiagnostics.now();
+      for (let mutex; (mutex = this.mutexes.get(locator.locatorHash));)
+        await mutex.catch(() => {});
+      fetchDiagnostics.record(`cache.mutexWait`, mutexStart);
+    }
+
     for (let mutex; (mutex = this.mutexes.get(locator.locatorHash));)
       await mutex;
 
     const [shouldMock, cachePath, checksum] = await loadPackageThroughMutex();
+
+    fetchDiagnostics.record(opts.skipIntegrityCheck ? `cache.fetchPackageFromCache.skipIntegrityCheck` : `cache.fetchPackageFromCache.checked`, callStart);
 
     if (!shouldMock)
       this.markedFiles.add(cachePath);

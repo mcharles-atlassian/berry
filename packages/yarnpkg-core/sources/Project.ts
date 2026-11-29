@@ -23,6 +23,7 @@ import {LockfileResolver}                                               from './
 import {DependencyMeta, Manifest, type PeerDependencyMeta}              from './Manifest';
 import {MessageName}                                                    from './MessageName';
 import {MultiResolver}                                                  from './MultiResolver';
+import {Hooks}                                                          from './Plugin';
 import {Report, ReportError}                                            from './Report';
 import {ResolveOptions, Resolver}                                       from './Resolver';
 import {RunInstallPleaseResolver}                                       from './RunInstallPleaseResolver';
@@ -31,13 +32,17 @@ import {ThrowReport}                                                    from './
 import {WorkspaceResolver}                                              from './WorkspaceResolver';
 import {Workspace}                                                      from './Workspace';
 import {YarnVersion}                                                    from './YarnVersion';
+import * as diagUtils                                                   from './diagUtils';
 import {isFolderInside}                                                 from './folderUtils';
 import * as formatUtils                                                 from './formatUtils';
+import * as fetchDiagnostics                                            from './fetchDiagnostics';
 import * as hashUtils                                                   from './hashUtils';
+import * as installProfile                                              from './installProfile';
 import * as miscUtils                                                   from './miscUtils';
 import * as nodeUtils                                                   from './nodeUtils';
 import * as scriptUtils                                                 from './scriptUtils';
 import * as semverUtils                                                 from './semverUtils';
+import * as stageTimings                                                from './stageTimings';
 import * as structUtils                                                 from './structUtils';
 import {LinkType}                                                       from './types';
 import {Descriptor, Ident, Locator, Package}                            from './types';
@@ -266,6 +271,8 @@ export type PeerWarning = {
   hash: string;
 };
 
+const getReduceDependencyHook = (hooks: Hooks) => hooks.reduceDependency;
+
 const makeLockfileChecksum = (normalizedContent: string) =>
   hashUtils.makeHash(`${INSTALL_STATE_VERSION}`, normalizedContent);
 
@@ -367,8 +374,8 @@ export class Project {
 
     Configuration.telemetry?.reportProject(project.cwd);
 
-    await project.setupResolutions();
-    await project.setupWorkspaces();
+    await installProfile.span(`project.setupResolutions`, () => diagUtils.span(`Project.setupResolutions`, () => project.setupResolutions()));
+    await installProfile.span(`project.setupWorkspaces`, () => diagUtils.span(`Project.setupWorkspaces`, () => project.setupWorkspaces()));
 
     Configuration.telemetry?.reportWorkspaceCount(project.workspaces.length);
     Configuration.telemetry?.reportDependencyCount(project.workspaces.reduce((sum, workspace) => sum + workspace.manifest.dependencies.size + workspace.manifest.devDependencies.size, 0));
@@ -415,12 +422,14 @@ export class Project {
     const defaultLanguageName = this.configuration.get(`defaultLanguageName`);
 
     if (xfs.existsSync(lockfilePath)) {
-      const content = await xfs.readFilePromise(lockfilePath, `utf8`);
+      const content = await diagUtils.span(`lockfile.read`, () => xfs.readFilePromise(lockfilePath, `utf8`));
+      diagUtils.record(`lockfile.bytes`, content.length);
 
       // We store the salted checksum of the lockfile in order to invalidate the install state when needed
-      this.lockFileChecksum = makeLockfileChecksum(content);
+      this.lockFileChecksum = diagUtils.spanSync(`lockfile.checksum`, () => makeLockfileChecksum(content));
 
-      const parsed: any = parseSyml(content);
+      const parsed: any = diagUtils.spanSync(`lockfile.parseSyml`, () => parseSyml(content));
+      const endLockfileLoad = diagUtils.startSpan(`lockfile.load`);
 
       // Protects against v1 lockfiles
       if (parsed.__metadata) {
@@ -486,6 +495,10 @@ export class Project {
       } else if (content.includes(`yarn lockfile v1`)) {
         this.lockfileLastVersion = -1;
       }
+
+      endLockfileLoad();
+      diagUtils.record(`lockfile.packages`, this.originalPackages.size);
+      diagUtils.record(`lockfile.descriptors`, this.storedDescriptors.size);
     }
   }
 
@@ -826,12 +839,17 @@ export class Project {
   async preparePackage(originalPkg: Package, {resolver, resolveOptions}: {resolver: Resolver, resolveOptions: ResolveOptions}) {
     const packageExtensions = await this.configuration.getPackageExtensions();
 
+    diagUtils.count(`preparePackage`);
+
+    const normalizeStart = diagUtils.timeStart();
     const pkg = this.configuration.normalizePackage(originalPkg, {packageExtensions});
+    diagUtils.timeEnd(`loop.sync.normalizePackage`, normalizeStart);
 
     for (const [identHash, descriptor] of pkg.dependencies) {
-      const dependency = await this.configuration.reduceHook(hooks => {
-        return hooks.reduceDependency;
-      }, descriptor, this, pkg, descriptor, {
+      if (diagUtils.enabled)
+        diagUtils.countUnique(`dependency.edges`, descriptor.descriptorHash);
+
+      const dependency = await this.configuration.reduceHook(getReduceDependencyHook, descriptor, this, pkg, descriptor, {
         resolver,
         resolveOptions,
       });
@@ -839,7 +857,13 @@ export class Project {
       if (!structUtils.areIdentsEqual(descriptor, dependency))
         throw new Error(`Assertion failed: The descriptor ident cannot be changed through aliases`);
 
+      if (diagUtils.enabled && dependency !== descriptor)
+        diagUtils.countUnique(`dependency.changedByHooks`, `${descriptor.descriptorHash}>${dependency.descriptorHash}`);
+
+      const bindStart = diagUtils.timeStart();
       const bound = resolver.bindDescriptor(dependency, pkg, resolveOptions);
+      diagUtils.timeEnd(`loop.sync.bindDescriptor`, bindStart);
+
       pkg.dependencies.set(identHash, bound);
     }
 
@@ -847,11 +871,27 @@ export class Project {
   }
 
   async resolveEverything(opts: Pick<InstallOptions, `report` | `resolver` | `checkResolutions` | `mode`> & ({report: Report, lockfileOnly: true} | {lockfileOnly?: boolean, cache: Cache})) {
+    return await diagUtils.span(`resolveEverything`, () => this.resolveEverythingImpl(opts));
+  }
+
+  private async resolveEverythingImpl(opts: Pick<InstallOptions, `report` | `resolver` | `checkResolutions` | `mode`> & ({report: Report, lockfileOnly: true} | {lockfileOnly?: boolean, cache: Cache})) {
     if (!this.workspacesByCwd || !this.workspacesByIdent)
       throw new Error(`Workspaces must have been setup before calling this function`);
 
+    diagUtils.record(`resolve.lockfileOnly`, !!opts.lockfileOnly);
+    diagUtils.record(`resolve.workspaces`, this.workspaces.length);
+    diagUtils.record(`resolve.in.originalPackages`, this.originalPackages.size);
+    diagUtils.record(`resolve.in.storedPackages`, this.storedPackages.size);
+    diagUtils.record(`resolve.in.storedResolutions`, this.storedResolutions.size);
+    diagUtils.record(`resolve.in.resolutionsField`, this.topLevelWorkspace.manifest.resolutions.length);
+
+    let endPhase = diagUtils.startSpan(`resolve.forgetVirtualResolutions`);
+
     // Reverts the changes that have been applied to the tree because of any previous virtual resolution pass
     this.forgetVirtualResolutions();
+
+    endPhase();
+    endPhase = diagUtils.startSpan(`resolve.snapshot`);
 
     // Plugins may have mutated the top-level `resolutions` since the last pass
     invalidateResolutionsIndex(this.topLevelWorkspace.manifest.resolutions);
@@ -861,9 +901,15 @@ export class Project {
 
     const addedPackages: Array<Locator> = [];
 
+    endPhase();
+    endPhase = diagUtils.startSpan(`resolve.forgetTransientResolutions`);
+
     // Ensures that we notice it when dependencies are added / removed from all sources coming from the filesystem
     if (!opts.lockfileOnly)
       this.forgetTransientResolutions();
+
+    endPhase();
+    endPhase = diagUtils.startSpan(`resolve.makeResolvers`);
 
     // Note that the resolution process is "offline" until everything has been
     // successfully resolved; all the processing is expected to have zero side
@@ -921,10 +967,27 @@ export class Project {
     const currentArchitecture = nodeUtils.getArchitectureSet();
     const supportedArchitectures = this.configuration.getSupportedArchitectures();
 
+    endPhase();
+    endPhase = diagUtils.startSpan(`resolve.loop`);
+
+    const protocolOf = (range: string) => {
+      const index = range.indexOf(`:`);
+      return index === -1 ? `<none>` : range.slice(0, index + 1);
+    };
+
+    let loopPasses = 0;
+
     await opts.report.startProgressPromise(Report.progressViaTitle(), async progress => {
       const startPackageResolution = async (locator: Locator) => {
+        if (diagUtils.enabled)
+          diagUtils.count(`package.resolve.protocol.${protocolOf(locator.reference)}`);
+
         const originalPkg = await miscUtils.prettifyAsyncErrors(async () => {
-          return await resolver.resolve(locator, resolveOptions);
+          const resolveStart = diagUtils.timeStart();
+          const resolution = resolver.resolve(locator, resolveOptions);
+          diagUtils.timeEnd(`loop.sync.resolve`, resolveStart);
+
+          return await resolution;
         }, message => {
           return `${structUtils.prettyLocator(this.configuration, locator)}: ${message}`;
         });
@@ -941,9 +1004,11 @@ export class Project {
 
         const pkg = await this.preparePackage(originalPkg, {resolver, resolveOptions});
 
+        const scheduleStart = diagUtils.timeStart();
         const dependencyResolutions = miscUtils.allSettledSafe([...pkg.dependencies.values()].map(descriptor => {
           return scheduleDescriptorResolution(descriptor);
         }));
+        diagUtils.timeEnd(`loop.sync.scheduleDependencies`, scheduleStart);
 
         resolutionQueue.push(dependencyResolutions);
 
@@ -962,6 +1027,9 @@ export class Project {
       };
 
       const schedulePackageResolution = async (locator: Locator) => {
+        if (diagUtils.enabled)
+          diagUtils.countUnique(`schedule.package`, locator.locatorHash);
+
         const promise = packageResolutionPromises.get(locator.locatorHash);
         if (typeof promise !== `undefined`)
           return promise;
@@ -981,13 +1049,25 @@ export class Project {
       };
 
       const startDescriptorResolution = async (descriptor: Descriptor): Promise<Package> => {
+        if (diagUtils.enabled)
+          diagUtils.count(`descriptor.resolve.protocol.${protocolOf(descriptor.range)}`);
+
+        const titleStart = diagUtils.timeStart();
         progress.setTitle(structUtils.prettyDescriptor(this.configuration, descriptor));
+        diagUtils.timeEnd(`loop.sync.progressTitle`, titleStart);
 
         const alias = this.resolutionAliases.get(descriptor.descriptorHash);
-        if (typeof alias !== `undefined`)
+        if (typeof alias !== `undefined`) {
+          diagUtils.count(`descriptor.alias`);
           return startDescriptorAliasing(descriptor, this.storedDescriptors.get(alias)!);
+        }
 
+        const resolutionDependenciesStart = diagUtils.timeStart();
         const resolutionDependenciesList = resolver.getResolutionDependencies(descriptor, resolveOptions);
+        diagUtils.timeEnd(`loop.sync.getResolutionDependencies`, resolutionDependenciesStart);
+
+        if (diagUtils.enabled)
+          diagUtils.count(`descriptor.resolutionDependencies`, Object.keys(resolutionDependenciesList).length);
         const resolvedDependencies = Object.fromEntries(
           await miscUtils.allSettledSafe(
             Object.entries(resolutionDependenciesList).map(async ([dependencyName, dependency]) => {
@@ -1002,7 +1082,11 @@ export class Project {
         );
 
         const candidateResolutions = await miscUtils.prettifyAsyncErrors(async () => {
-          return await resolver.getCandidates(descriptor, resolvedDependencies, resolveOptions);
+          const candidatesStart = diagUtils.timeStart();
+          const candidates = resolver.getCandidates(descriptor, resolvedDependencies, resolveOptions);
+          diagUtils.timeEnd(`loop.sync.getCandidates`, candidatesStart);
+
+          return await candidates;
         }, message => {
           return `${structUtils.prettyDescriptor(this.configuration, descriptor)}: ${message}`;
         });
@@ -1025,6 +1109,9 @@ export class Project {
       };
 
       const scheduleDescriptorResolution = (descriptor: Descriptor) => {
+        if (diagUtils.enabled)
+          diagUtils.countUnique(`schedule.descriptor`, descriptor.descriptorHash);
+
         const promise = descriptorResolutionPromises.get(descriptor.descriptorHash);
         if (typeof promise !== `undefined`)
           return promise;
@@ -1044,9 +1131,18 @@ export class Project {
       while (resolutionQueue.length > 0) {
         const copy = [...resolutionQueue];
         resolutionQueue.length = 0;
+        loopPasses += 1;
         await miscUtils.allSettledSafe(copy);
       }
     });
+
+    endPhase();
+    endPhase = diagUtils.startSpan(`resolve.addedRemoved`);
+
+    diagUtils.record(`resolve.loop.passes`, loopPasses);
+    diagUtils.record(`resolve.loop.descriptors`, allDescriptors.size);
+    diagUtils.record(`resolve.loop.packages`, allPackages.size);
+    diagUtils.record(`resolve.loop.addedPackages`, addedPackages.length);
 
     // What remains is a removed package
     const removedPackages: Array<Locator> = miscUtils.mapAndFilter(initialPackages.values(), pkg => {
@@ -1087,6 +1183,11 @@ export class Project {
       }
     }
 
+    endPhase();
+    endPhase = diagUtils.startSpan(`resolve.virtual`);
+
+    diagUtils.record(`resolve.loop.removedPackages`, removedPackages.length);
+
     // In this step we now create virtual packages for each package with at
     // least one peer dependency. We also use it to search for the alias
     // descriptors that aren't depended upon by anything and can be safely
@@ -1113,6 +1214,9 @@ export class Project {
       allResolutions,
       allPackages,
     });
+
+    endPhase();
+    endPhase = diagUtils.startSpan(`resolve.finalize`);
 
     for (const locatorHash of resolutionDependencies)
       optionalBuilds.delete(locatorHash);
@@ -1169,6 +1273,16 @@ export class Project {
     this.peerRequirements = peerRequirements;
     this.peerWarnings = peerWarnings;
     this.peerRequirementNodes = peerRequirementNodes;
+
+    endPhase();
+
+    diagUtils.record(`resolve.out.descriptors`, allDescriptors.size);
+    diagUtils.record(`resolve.out.packages`, allPackages.size);
+    diagUtils.record(`resolve.out.originalPackages`, originalPackages.size);
+    diagUtils.record(`resolve.out.accessibleLocators`, accessibleLocators.size);
+    diagUtils.record(`resolve.out.peerRequirements`, peerRequirements.size);
+    diagUtils.record(`resolve.out.peerRequirementNodes`, peerRequirementNodes.size);
+    diagUtils.record(`resolve.out.peerWarnings`, peerWarnings.length);
   }
 
   async fetchEverything({cache, report, fetcher: userFetcher, mode, persistProject = true}: InstallOptions) {
@@ -1180,6 +1294,8 @@ export class Project {
 
     const fetcher = userFetcher || this.configuration.makeFetcher();
     const fetcherOptions = {checksums: this.storedChecksums, project: this, cache, fetcher, report, cacheOptions};
+
+    const planStart = fetchDiagnostics.now();
 
     let locatorHashes = Array.from(
       new Set(
@@ -1206,6 +1322,11 @@ export class Project {
     const progress = Report.progressViaCounter(locatorHashes.length);
     await report.reportProgress(progress);
 
+    fetchDiagnostics.record(`fetch.plan`, planStart);
+    fetchDiagnostics.count(`fetch.locators`, locatorHashes.length);
+
+    const loopStart = fetchDiagnostics.now();
+
     // Workers pulling from a shared iterator, rather than one queued task per package: p-limit dequeues with
     // Array#shift, which is linear in the queue size and adds up to seconds with tens of thousands of packages. It must
     // stay an array iterator: those have no `return()`, so a worker that throws out of its loop (only an assertion
@@ -1216,8 +1337,17 @@ export class Project {
       if (!pkg)
         throw new Error(`Assertion failed: The locator should have been registered`);
 
-      if (structUtils.isVirtualLocator(pkg))
+      if (structUtils.isVirtualLocator(pkg)) {
+        fetchDiagnostics.count(`fetch.packages.virtual`);
         return;
+      }
+
+      const packageStart = fetchDiagnostics.now();
+      const packageKind = fetchDiagnostics.enabled
+        ? pkg.reference.slice(0, pkg.reference.indexOf(`:`) + 1) || `unknown:`
+        : ``;
+
+      fetchDiagnostics.record(`fetch.queueWait`, loopStart, packageStart);
 
       let fetchResult;
       try {
@@ -1237,6 +1367,9 @@ export class Project {
       if (fetchResult.releaseFs) {
         fetchResult.releaseFs();
       }
+
+      fetchDiagnostics.record(`fetch.package.${packageKind}`, packageStart);
+      fetchDiagnostics.recordSlow(`fetch.package`, packageStart, fetchDiagnostics.enabled ? structUtils.stringifyLocator(pkg) : ``);
     };
 
     await miscUtils.allSettledSafe(Array.from({length: FETCHER_CONCURRENCY}, async () => {
@@ -1249,11 +1382,15 @@ export class Project {
       }
     }));
 
+    fetchDiagnostics.record(`fetch.loop`, loopStart);
+    fetchDiagnostics.count(`fetch.cacheHits`, report.cacheHits.size);
+    fetchDiagnostics.count(`fetch.cacheMisses`, report.cacheMisses.size - initialCacheMisses.size);
+
     if (firstError)
       throw firstError;
 
     const cleanInfo = persistProject && mode !== InstallMode.UpdateLockfile
-      ? await this.cacheCleanup({cache, report})
+      ? await fetchDiagnostics.time(`fetch.cacheCleanup`, () => this.cacheCleanup({cache, report}))
       : null;
 
     const fetchCacheMisses = [...report.cacheMisses].filter(locatorHash => {
@@ -1334,13 +1471,17 @@ export class Project {
       buildLocations: Array<PortablePath>;
     }> = new Map();
 
-    const fetchResultsPerPackage = new Map(await miscUtils.allSettledSafe([...this.accessibleLocators].map(async locatorHash => {
+    let endSpan = installProfile.start(`link.fetchResults`);
+
+    fetchDiagnostics.count(`link.refetch.packages`, this.accessibleLocators.size);
+
+    const fetchResultsPerPackage = new Map(await fetchDiagnostics.time(`link.refetch`, () => miscUtils.allSettledSafe([...this.accessibleLocators].map(async locatorHash => {
       const pkg = this.storedPackages.get(locatorHash);
       if (!pkg)
         throw new Error(`Assertion failed: The locator should have been registered`);
 
       return [locatorHash, await fetcher.fetch(pkg, fetcherOptions)] as const;
-    })));
+    }))));
 
     const pendingPromises: Array<Promise<void>> = [];
 
@@ -1348,6 +1489,10 @@ export class Project {
     const skippedBuildLogs: Array<[Locator, (report: Report) => void]> = [];
 
     // Step 1: Installing the packages on the disk
+
+    endSpan();
+    endSpan = installProfile.start(`link.installPackages`);
+    installProfile.count(`link.packages`, this.accessibleLocators.size);
 
     for (const locatorHash of this.accessibleLocators) {
       const pkg = this.storedPackages.get(locatorHash);
@@ -1444,6 +1589,9 @@ export class Project {
 
     // Step 2: Link packages together
 
+    endSpan();
+    endSpan = installProfile.start(`link.attachDependencies`);
+
     const externalDependents: Map<LocatorHash, Array<PortablePath>> = new Map();
 
     for (const locatorHash of this.accessibleLocators) {
@@ -1530,6 +1678,9 @@ export class Project {
 
     // Step 3: Inform our linkers that they should have all the info needed
 
+    endSpan();
+    endSpan = installProfile.start(`link.finalize`);
+
     const linkersCustomData = new Map();
 
     for (const [linker, installer] of installers) {
@@ -1558,10 +1709,15 @@ export class Project {
 
     await miscUtils.allSettledSafe(pendingPromises);
 
+    endSpan();
+
     // Step 4: Build the packages in multiple steps
 
     if (mode === InstallMode.SkipBuild)
       return;
+
+    endSpan = installProfile.start(`link.builds`);
+    installProfile.count(`link.builds.candidates`, packageBuildDirectives.size);
 
     for (const [, explain] of miscUtils.sortMap(skippedBuildLogs, ([locator]) => structUtils.stringifyLocator(locator)))
       explain(report);
@@ -1700,8 +1856,11 @@ export class Project {
         if (this.storedBuildState.get(pkg.locatorHash) === buildHash) {
           nextBState.set(pkg.locatorHash, buildHash);
           buildablePackages.delete(locatorHash);
+          installProfile.count(`link.builds.unchanged`);
           continue;
         }
+
+        installProfile.count(`link.builds.run`);
 
         // The install state is persisted after the builds finish (because it
         // contains the build state), but if we need to run builds then we
@@ -1717,7 +1876,7 @@ export class Project {
         else
           report.reportInfo(MessageName.MUST_BUILD, `${structUtils.prettyLocator(this.configuration, pkg)} must be built because it never has been before or the last one failed`);
 
-        const pkgBuilds = buildInfo.buildLocations.map(location => buildLimit(async () => {
+        const pkgBuilds = buildInfo.buildLocations.map(location => buildLimit(() => installProfile.time(`link.build ${structUtils.stringifyLocator(pkg)}`, async () => {
           if (!ppath.isAbsolute(location))
             throw new Error(`Assertion failed: Expected the build location to be absolute (not ${location})`);
 
@@ -1789,7 +1948,7 @@ export class Project {
           }
 
           return true;
-        }));
+        })));
 
         buildPromises.push(
           ...pkgBuilds,
@@ -1830,6 +1989,8 @@ export class Project {
     this.storedBuildState = nextBState;
     this.areBuildsComplete = Array.from(packageBuildDirectives.keys()).every(locatorHash => nextBState.has(locatorHash));
     this.skippedBuilds = nextSkippedBuilds;
+
+    endSpan();
   }
 
   async installWithNewReport(reportOpts: {json?: boolean, quiet?: boolean, stdout: internal.Writable}, installOpts: Omit<InstallOptions, `report`>) {
@@ -1848,10 +2009,23 @@ export class Project {
   }
 
   async install(opts: InstallOptions) {
+    stageTimings.markInstall();
+
+    return await diagUtils.span(`Project.install`, () => this.installImpl(opts));
+  }
+
+  private async installImpl(opts: InstallOptions) {
     const nodeLinker = this.configuration.get(`nodeLinker`);
     Configuration.telemetry?.reportInstall(nodeLinker);
 
+    diagUtils.record(`install.mode`, opts.mode ?? null);
+    diagUtils.record(`install.skipIfUpToDate`, !!opts.skipIfUpToDate);
+    diagUtils.record(`install.persistProject`, opts.persistProject !== false);
+
+    let endStep = diagUtils.startSpan(`install.validateProject`);
+
     let hasPreErrors = false;
+    const endValidation = installProfile.start(`install.validateProject`);
     await opts.report.startTimerPromise(`Project validation`, {
       skipIfEmpty: true,
     }, async () => {
@@ -1871,27 +2045,46 @@ export class Project {
       });
     });
 
+    endValidation();
+    endStep();
+
     if (hasPreErrors)
       return;
+
+    endStep = diagUtils.startSpan(`install.getUpToDateHash`);
 
     // What this install starts from, compared to what the last one ended with (installs that persist the project
     // compute it again once they're done, so there's no need for it if there's nothing to compare it to)
     const upToDateHash = this.storedUpToDateKey !== null || opts.persistProject === false
-      ? await this.getUpToDateHash(opts)
+      ? await installProfile.span(`install.upToDate.hash`, () => this.getUpToDateHash(opts))
       : null;
+
+    endStep();
 
     // The packages the lockfile lists (before the resolution step replaces them with what it resolves)
     const lockfileLocators = new Set(this.originalPackages.keys());
 
-    if (upToDateHash !== null && await this.isUpToDate(upToDateHash, opts)) {
+    endStep = diagUtils.startSpan(`install.isUpToDate`);
+    const isUpToDate = upToDateHash !== null && await installProfile.span(`install.upToDate.check`, () => this.isUpToDate(upToDateHash, opts));
+    endStep();
+
+    diagUtils.record(`install.upToDate`, isUpToDate);
+    diagUtils.record(`install.upToDate.hasHash`, upToDateHash !== null);
+    diagUtils.record(`install.upToDate.hasStoredKey`, this.storedUpToDateKey !== null);
+    diagUtils.record(`install.upToDate.keyMatches`, this.storedUpToDateKey !== null && this.storedUpToDateKey.key === upToDateHash);
+
+    if (isUpToDate) {
       opts.report.reportInfo(MessageName.UNNAMED, `Already up to date`);
+      installProfile.note(`install.skipped`, true);
 
       // The validation hooks look at the dependency tree, which the lockfile (unchanged since) resolves to
-      await this.restoreInstallState({restoreLinkersCustomData: false, restoreBuildState: false, restoreResolutions: true});
+      await installProfile.span(`install.upToDate.restoreState`, () => this.restoreInstallState({restoreLinkersCustomData: false, restoreBuildState: false, restoreResolutions: true}));
 
-      await this.completeInstall(opts);
+      await installProfile.span(`install.complete`, () => this.completeInstall(opts));
       return;
     }
+
+    installProfile.note(`install.skipped`, false);
 
     // Until this install fully succeeds, the next one can't skip anything
     this.storedUpToDateKey = null;
@@ -1919,9 +2112,14 @@ export class Project {
       }
     }
 
+    endStep = diagUtils.startSpan(`install.resolutionStep`);
+
     await opts.report.startTimerPromise(`Resolution step`, async () => {
-      await this.resolveEverything(opts);
+      await installProfile.span(`install.resolution`, () => this.resolveEverything(opts));
     });
+
+    endStep();
+    endStep = diagUtils.startSpan(`install.postResolutionValidation`);
 
     await opts.report.startTimerPromise(`Post-resolution validation`, {
       skipIfEmpty: true,
@@ -1985,9 +2183,15 @@ export class Project {
           if (extension.userProvided && extension.status === PackageExtensionStatus.Active)
             Configuration.telemetry?.reportPackageExtension(formatUtils.json(extension, formatUtils.Type.PACKAGE_EXTENSION));
 
+    endStep();
+    endStep = diagUtils.startSpan(`install.fetchStep`);
+
     await opts.report.startTimerPromise(`Fetch step`, async () => {
-      await this.fetchEverything(opts);
+      await installProfile.span(`install.fetch`, () => fetchDiagnostics.phase(`install.fetch`, () => this.fetchEverything(opts)));
     });
+
+    endStep();
+    endStep = diagUtils.startSpan(`install.persist`);
 
     const immutablePatterns = opts.immutable
       ? [...new Set(this.configuration.get(`immutablePatterns`))].sort()
@@ -1998,8 +2202,12 @@ export class Project {
     }));
 
     if (typeof opts.persistProject === `undefined` || opts.persistProject)
-      await this.persist();
+      await installProfile.span(`install.persistProject`, () => this.persist());
 
+    endStep();
+    endStep = diagUtils.startSpan(`install.linkStep`);
+
+    const endLink = installProfile.start(`install.link`);
     await opts.report.startTimerPromise(`Link step`, async () => {
       if (opts.mode === InstallMode.UpdateLockfile) {
         opts.report.reportWarning(MessageName.UPDATE_LOCKFILE_ONLY_SKIP_LINK, `Skipped due to ${formatUtils.pretty(this.configuration, `mode=update-lockfile`, formatUtils.Type.CODE)}`);
@@ -2022,14 +2230,17 @@ export class Project {
       // rewritten the lockfile and the manifests, so what the next install will start from has to be computed again;
       // other installs (`yarn workspaces focus` and similar) only changed what they resolved, which isn't on disk
       const finalUpToDateHash = opts.persistProject !== false
-        ? await this.getUpToDateHash(opts)
+        ? await installProfile.span(`link.upToDateHash`, () => this.getUpToDateHash(opts))
         : this.isLockfileUpToDate(lockfileLocators) ? upToDateHash : null;
 
       this.storedUpToDateKey = finalUpToDateHash !== null ? this.makeUpToDateKey(finalUpToDateHash, opts) : null;
     });
+    endLink();
 
-    await this.persistInstallStateFile();
-    await this.completeInstall(opts);
+    endStep();
+
+    await installProfile.span(`install.persistInstallState`, () => this.persistInstallStateFile());
+    await installProfile.span(`install.complete`, () => this.completeInstall(opts));
   }
 
   /**
@@ -2038,6 +2249,7 @@ export class Project {
    */
   private async completeInstall(opts: InstallOptions) {
     let hasPostErrors = false;
+    const endValidation = installProfile.start(`install.complete.validateAfterInstall`);
     await opts.report.startTimerPromise(`Post-install validation`, {
       skipIfEmpty: true,
     }, async () => {
@@ -2054,12 +2266,14 @@ export class Project {
       });
     });
 
+    endValidation();
+
     if (hasPostErrors)
       return;
 
-    await this.configuration.triggerHook(hooks => {
+    await installProfile.span(`install.complete.afterAllInstalled`, () => this.configuration.triggerHook(hooks => {
       return hooks.afterAllInstalled;
-    }, this, opts);
+    }, this, opts));
   }
 
   /**
@@ -2072,13 +2286,18 @@ export class Project {
     if (this.storedUpToDateKey === null || this.storedUpToDateKey.key !== upToDateHash)
       return false;
 
-    for (const archive of this.storedUpToDateKey.archives)
-      if (!xfs.existsSync(archive))
-        return false;
+    const archives = this.storedUpToDateKey.archives;
+    const areArchivesPresent = installProfile.spanSync(`upToDate.check.archives`, () => {
+      installProfile.count(`upToDate.archives`, archives.length);
+      return archives.every(archive => xfs.existsSync(archive));
+    });
 
-    const upToDate = await this.configuration.reduceHook(hooks => {
+    if (!areArchivesPresent)
+      return false;
+
+    const upToDate = await installProfile.span(`upToDate.check.linkers`, () => this.configuration.reduceHook(hooks => {
       return hooks.isInstallUpToDate;
-    }, null as boolean | null, this, opts);
+    }, null as boolean | null, this, opts));
 
     return upToDate === true;
   }
@@ -2131,6 +2350,7 @@ export class Project {
 
     // Yarn itself, its plugins and every module they loaded (by content, since checkouts don't preserve mtimes), Node,
     // and the system
+    let endSpan = installProfile.start(`upToDate.hash.modules`);
     try {
       update(YarnVersion ?? ``, process.version, JSON.stringify(nodeUtils.getArchitecture()));
       update(JSON.stringify([...this.configuration.plugins.keys()]));
@@ -2145,6 +2365,9 @@ export class Project {
     } catch {
       return null;
     }
+
+    endSpan();
+    endSpan = installProfile.start(`upToDate.hash.settings`);
 
     // What plugins already contribute to the hash that decides when packages must be built again
     await this.configuration.triggerHook(hooks => {
@@ -2168,16 +2391,25 @@ export class Project {
       return value;
     }));
 
+    endSpan();
+    endSpan = installProfile.start(`upToDate.hash.workspaces`);
+
     // The workspaces as the install sees them, which isn't always what's on disk (`yarn workspaces focus` and similar
     // commands strip the dependencies of the workspaces they don't install)
     for (const workspace of this.workspaces)
       update(workspace.relativeCwd, JSON.stringify(workspace.manifest.exportTo({})));
+
+    endSpan();
+    endSpan = installProfile.start(`upToDate.hash.lockfile`);
 
     try {
       update(await xfs.readFilePromise(ppath.join(this.cwd, Filename.lockfile)));
     } catch {
       return null;
     }
+
+    endSpan();
+    endSpan = installProfile.start(`upToDate.hash.keyParts`);
 
     // Packages from other protocols (patches, links, ...) can change without anything else changing, so the plugins
     // that handle them tell what they depend on
@@ -2203,6 +2435,9 @@ export class Project {
 
     for (const keyPart of [...keyParts].sort())
       update(keyPart);
+
+    installProfile.count(`upToDate.keyParts`, keyParts.size);
+    endSpan();
 
     return hash.digest(`hex`);
   }
@@ -2319,27 +2554,38 @@ export class Project {
       fields.push(...category);
 
     const installState = pick(this, fields) as InstallState;
-    const serializedState = v8.serialize(installState);
-    const newInstallStateChecksum = hashUtils.makeHash(serializedState);
+    const serializedState = installProfile.spanSync(`installState.serialize`, () => v8.serialize(installState));
+    const newInstallStateChecksum = installProfile.spanSync(`installState.hash`, () => hashUtils.makeHash(serializedState));
     if (this.installStateChecksum === newInstallStateChecksum)
       return;
 
     const installStatePath = this.configuration.get(`installStatePath`);
 
     await xfs.mkdirPromise(ppath.dirname(installStatePath), {recursive: true});
-    await xfs.writeFilePromise(installStatePath, await compress(serializedState) as Buffer);
+    const compressedState = await installProfile.span(`installState.compress`, () => compress(serializedState));
+    await installProfile.span(`installState.write`, () => xfs.writeFilePromise(installStatePath, compressedState as Buffer));
+    installProfile.note(`installState.written`, {serializedBytes: serializedState.byteLength, compressedBytes: compressedState.byteLength});
 
     this.installStateChecksum = newInstallStateChecksum;
   }
 
-  async restoreInstallState({restoreLinkersCustomData = true, restoreResolutions = true, restoreBuildState = true}: RestoreInstallStateOpts = {}) {
+  async restoreInstallState(opts: RestoreInstallStateOpts = {}) {
+    return await diagUtils.span(`Project.restoreInstallState`, () => this.restoreInstallStateImpl(opts));
+  }
+
+  private async restoreInstallStateImpl({restoreLinkersCustomData = true, restoreResolutions = true, restoreBuildState = true}: RestoreInstallStateOpts = {}) {
     const installStatePath = this.configuration.get(`installStatePath`);
+
+    diagUtils.count(`restoreInstallState`);
+    diagUtils.record(`restoreInstallState.last`, {restoreLinkersCustomData, restoreResolutions, restoreBuildState});
 
     let installState: InstallState;
     try {
-      const installStateBuffer = await decompress(await xfs.readFilePromise(installStatePath)) as Buffer;
-      installState = v8.deserialize(installStateBuffer);
-      this.installStateChecksum = hashUtils.makeHash(installStateBuffer);
+      const compressedState = await installProfile.span(`installState.read`, () => xfs.readFilePromise(installStatePath));
+      const installStateBuffer = await installProfile.span(`installState.decompress`, () => decompress(compressedState)) as Buffer;
+      installState = installProfile.spanSync(`installState.deserialize`, () => v8.deserialize(installStateBuffer));
+      this.installStateChecksum = installProfile.spanSync(`installState.hash`, () => hashUtils.makeHash(installStateBuffer));
+      installProfile.note(`installState.restored`, {serializedBytes: installStateBuffer.byteLength, compressedBytes: compressedState.byteLength});
     } catch {
       // If for whatever reason the install state can't be restored
       // carry on as if it doesn't exist.
@@ -2482,6 +2728,8 @@ function applyVirtualResolutionMutations({
 
   // We must keep a copy of the workspaces original dependencies, because they
   // may be overridden during the virtual package resolution - cf Dragon Test #5
+  let endVirtualPhase = diagUtils.startSpan(`virtual.copyWorkspaces`);
+
   const originalWorkspaceDefinitions = new Map<LocatorHash, Package | null>(project.workspaces.map(workspace => {
     const locatorHash = workspace.anchoredLocator.locatorHash;
 
@@ -2536,6 +2784,9 @@ function applyVirtualResolutionMutations({
     if (!optional)
       optionalBuilds.delete(parentLocator.locatorHash);
 
+    if (diagUtils.enabled)
+      diagUtils.countUnique(`virtual.visit`, parentLocator.locatorHash);
+
     if (accessibleLocators.has(parentLocator.locatorHash))
       return;
 
@@ -2554,6 +2805,8 @@ function applyVirtualResolutionMutations({
     const fourthPass = [];
 
     for (const descriptor of Array.from(parentPackage.dependencies.values())) {
+      diagUtils.count(`virtual.edges`);
+
       // We shouldn't virtualize the package if it was obtained through a peer
       // dependency (which can't be the case for workspaces when resolved
       // through their top-level)
@@ -2589,9 +2842,13 @@ function applyVirtualResolutionMutations({
         throw new Error(`Assertion failed: The package (${resolution}, resolved from ${structUtils.prettyDescriptor(project.configuration, descriptor)}) should have been registered`);
 
       if (pkg.peerDependencies.size === 0) {
+        diagUtils.count(`virtual.edges.withoutPeers`);
         resolvePeerDependencies(descriptor, pkg, new Map(), {top, optional: isOptional});
         continue;
       }
+
+      if (diagUtils.enabled)
+        diagUtils.countUnique(`virtual.edges.withPeers`, pkg.locatorHash);
 
       let virtualizedDescriptor: Descriptor;
       let virtualizedPackage: Package;
@@ -2603,6 +2860,9 @@ function applyVirtualResolutionMutations({
       firstPass.push(() => {
         virtualizedDescriptor = structUtils.virtualizeDescriptor(descriptor, parentLocator.locatorHash);
         virtualizedPackage = structUtils.virtualizePackage(pkg, parentLocator.locatorHash);
+
+        if (diagUtils.enabled)
+          diagUtils.countUnique(`virtual.virtualize`, virtualizedPackage.locatorHash);
 
         parentPackage.dependencies.set(descriptor.identHash, virtualizedDescriptor);
 
@@ -2759,10 +3019,17 @@ function applyVirtualResolutionMutations({
       });
     }
 
+    const passStart = diagUtils.timeStart();
     for (const fn of [...firstPass, ...secondPass])
       fn();
+    if (firstPass.length > 0)
+      diagUtils.timeEnd(`virtual.sync.firstSecondPass`, passStart);
+
+    const dedupeStart = diagUtils.timeStart();
+    const hadDedupeCandidates = dedupeCandidates.size > 0;
 
     for (const locatorHash of dedupeCandidates) {
+      diagUtils.count(`virtual.dedupe.candidates`);
       // Remove locatorHash here so that if a dependency is deduped, it will be
       // deduped again when added to the dedupe candidates
       dedupeCandidates.delete(locatorHash);
@@ -2792,6 +3059,8 @@ function applyVirtualResolutionMutations({
         continue;
       }
 
+      diagUtils.count(`virtual.dedupe.deduped`);
+
       // Change every descriptor that is resolving to the virtual package to
       // resolve to the master locator instead, then discard the virtual
       // package
@@ -2820,10 +3089,16 @@ function applyVirtualResolutionMutations({
       }
     }
 
+    if (hadDedupeCandidates)
+      diagUtils.timeEnd(`virtual.sync.dedupe`, dedupeStart);
+
     for (const fn of [...thirdPass, ...fourthPass]) {
       fn();
     }
   };
+
+  endVirtualPhase();
+  endVirtualPhase = diagUtils.startSpan(`virtual.traverse`);
 
   for (const workspace of project.workspaces) {
     const locator = workspace.anchoredLocator;
@@ -2831,6 +3106,12 @@ function applyVirtualResolutionMutations({
     volatileDescriptors.delete(workspace.anchoredDescriptor.descriptorHash);
     resolvePeerDependencies(workspace.anchoredDescriptor, locator, new Map(), {top: locator.locatorHash, optional: false});
   }
+
+  endVirtualPhase();
+  endVirtualPhase = diagUtils.startSpan(`virtual.peerRequirements`);
+
+  diagUtils.record(`virtual.instances`, allVirtualInstances.size);
+  diagUtils.record(`virtual.peerRequirementNodes`, peerRequirementNodes.size);
 
   for (const requirement of peerRequirementNodes.values()) {
     // Only generate warnings on root requirements
@@ -2943,6 +3224,8 @@ function applyVirtualResolutionMutations({
       }
     }
   }
+
+  endVirtualPhase();
 }
 
 function * allPeerRequestsWithRoot(root: PeerRequestNode | PeerRequirementNode) {

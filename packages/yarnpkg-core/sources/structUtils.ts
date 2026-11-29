@@ -6,6 +6,7 @@ import {makeParser}                                from 'tinylogic';
 import {Configuration}                             from './Configuration';
 import type {PeerRequestNode, PeerRequirementNode} from './Project';
 import {Workspace}                                 from './Workspace';
+import * as diagUtils                              from './diagUtils';
 import * as formatUtils                            from './formatUtils';
 import * as hashUtils                              from './hashUtils';
 import * as miscUtils                              from './miscUtils';
@@ -34,8 +35,14 @@ function makeStructHash<T extends string>(prefix: string | null, suffix: string)
   let hashes = structHashCache.get(prefixKey);
   let hash = hashes?.get(suffix);
 
+  diagUtils.count(`structHash.calls`);
+
   if (typeof hash === `undefined`) {
+    diagUtils.count(`structHash.misses`);
+
     if (structHashCacheSize >= STRUCT_HASH_CACHE_SIZE) {
+      diagUtils.count(`structHash.cacheClears`);
+
       structHashCache.clear();
       structHashCacheSize = 0;
       hashes = undefined;
