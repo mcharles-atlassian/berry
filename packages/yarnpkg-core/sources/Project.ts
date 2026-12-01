@@ -218,9 +218,25 @@ const INSTALL_STATE_FIELDS = {
 // stage timings to stderr; AFM_VIRT_FAST=0 turns this branch's load-path speedups off, for before/after runs of one bundle
 const virtTimings = process.env.AFM_VIRT_TIMINGS === `1`;
 export const virtFast = process.env.AFM_VIRT_FAST !== `0`;
-const virtTime = (label: string, start: number) => {
-  if (virtTimings) {
-    process.stderr.write(`virt-timing ${label} ${Math.round(performance.now() - start)} ms\n`);
+type VirtStart = {wall: number, cpu: NodeJS.CpuUsage} | null;
+const virtNow = (): VirtStart => virtTimings ? {wall: performance.now(), cpu: process.cpuUsage()} : null;
+let virtGcMs = 0;
+if (virtTimings) {
+  const {PerformanceObserver} = require(`perf_hooks`);
+  new PerformanceObserver((list: any) => {
+    for (const entry of list.getEntries()) {
+      virtGcMs += entry.duration;
+    }
+  }).observe({entryTypes: [`gc`]});
+  process.on(`exit`, () => {
+    process.stderr.write(`virt-timing gc.total ${Math.round(virtGcMs)} ms (cpu 0)\n`);
+  });
+}
+
+const virtTime = (label: string, start: VirtStart) => {
+  if (virtTimings && start !== null) {
+    const cpu = process.cpuUsage(start.cpu);
+    process.stderr.write(`virt-timing ${label} ${Math.round(performance.now() - start.wall)} ms (cpu ${Math.round((cpu.user + cpu.system) / 1000)}, gc ${Math.round(virtGcMs)})\n`);
   }
 };
 
@@ -395,10 +411,10 @@ export class Project {
 
     Configuration.telemetry?.reportProject(project.cwd);
 
-    let t0 = performance.now();
+    let t0 = virtNow();
     await project.setupResolutions();
     virtTime(`find.setupResolutions`, t0);
-    t0 = performance.now();
+    t0 = virtNow();
     await project.setupWorkspaces();
     virtTime(`find.setupWorkspaces`, t0);
 
@@ -879,7 +895,7 @@ export class Project {
   }
 
   async resolveEverything(opts: Pick<InstallOptions, `report` | `resolver` | `checkResolutions` | `mode`> & {peerWarnings?: boolean} & ({report: Report, lockfileOnly: true} | {lockfileOnly?: boolean, cache: Cache})) {
-    const tResolve = performance.now();
+    const tResolve = virtNow();
     if (!this.workspacesByCwd || !this.workspacesByIdent)
       throw new Error(`Workspaces must have been setup before calling this function`);
 
@@ -1082,7 +1098,7 @@ export class Project {
     });
 
     virtTime(`resolve.resolution`, tResolve);
-    const tVirtual = performance.now();
+    const tVirtual = virtNow();
 
     // What remains is a removed package
     const removedPackages: Array<Locator> = miscUtils.mapAndFilter(initialPackages.values(), pkg => {
@@ -2357,13 +2373,13 @@ export class Project {
     for (const category of Object.values(INSTALL_STATE_FIELDS))
       fields.push(...category);
 
-    let t0 = performance.now();
+    let t0 = virtNow();
     const installState = pick(this, fields) as InstallState;
     const serializedState = v8.serialize(installState);
     virtTime(`persist.serialize`, t0);
 
     if (!virtFast) {
-      t0 = performance.now();
+      t0 = virtNow();
       const newInstallStateChecksum = hashUtils.makeHash(serializedState);
       virtTime(`persist.hash`, t0);
       if (this.installStateChecksum === newInstallStateChecksum)
@@ -2371,7 +2387,7 @@ export class Project {
 
       const installStatePath = this.configuration.get(`installStatePath`);
 
-      t0 = performance.now();
+      t0 = virtNow();
       await xfs.mkdirPromise(ppath.dirname(installStatePath), {recursive: true});
       await xfs.writeFilePromise(installStatePath, await compress(serializedState) as Buffer);
       virtTime(`persist.compressWrite`, t0);
@@ -2382,7 +2398,7 @@ export class Project {
 
     // Same decision as comparing checksums: a state of another size has changed, one of the same size is compared by
     // checksum (both computed off the main thread, alongside the compression)
-    t0 = performance.now();
+    t0 = virtNow();
     const previousSize = this.installStateSize;
     const previousChecksum = this.installStateChecksumPromise ?? Promise.resolve(this.installStateChecksum);
     this.setInstallStateChecksum(serializedState);
@@ -2426,15 +2442,15 @@ export class Project {
   async restoreInstallState({restoreLinkersCustomData = true, restoreResolutions = true, restoreBuildState = true}: RestoreInstallStateOpts = {}) {
     const installStatePath = this.configuration.get(`installStatePath`);
 
-    let installState: InstallState;
+    let installState: InstallState | null;
     try {
-      let t0 = performance.now();
+      let t0 = virtNow();
       const installStateBuffer = await decompress(await xfs.readFilePromise(installStatePath)) as Buffer;
       virtTime(`restore.readDecompress`, t0);
-      t0 = performance.now();
+      t0 = virtNow();
       installState = v8.deserialize(installStateBuffer);
       virtTime(`restore.deserialize`, t0);
-      t0 = performance.now();
+      t0 = virtNow();
       // The checksum only tells the next persist whether the state changed. When the resolutions are restored from a
       // different lockfile, the light resolution below always changes the state (its lockFileChecksum, at least), so the
       // file is written again whatever the checksum, and hashing the whole state is wasted
@@ -2464,6 +2480,11 @@ export class Project {
       if (installState.lockFileChecksum === this.lockFileChecksum) {
         Object.assign(this, pick(installState, INSTALL_STATE_FIELDS.restoreResolutions));
       } else {
+        // The stale resolutions (hundreds of MB of objects on large projects) would otherwise stay alive, and be
+        // traced by every garbage collection, all through the light resolution that replaces them
+        if (virtFast)
+          installState = null;
+
         // Peer warnings aren't part of the install state, and whoever reads them (`yarn explain peer-requirements`)
         // runs its own light resolution
         await this.applyLightResolution({peerWarnings: false});
@@ -2472,7 +2493,7 @@ export class Project {
   }
 
   async applyLightResolution({peerWarnings = true}: {peerWarnings?: boolean} = {}) {
-    const t0 = performance.now();
+    const t0 = virtNow();
     await this.resolveEverything({
       lockfileOnly: true,
       report: new ThrowReport(),
@@ -2943,7 +2964,7 @@ function applyVirtualResolutionMutations({
     }
   };
 
-  const tTraversal = performance.now();
+  const tTraversal = virtNow();
   for (const workspace of project.workspaces) {
     const locator = workspace.anchoredLocator;
 
@@ -2954,7 +2975,7 @@ function applyVirtualResolutionMutations({
   if (virtTimings)
     process.stderr.write(`virt-timing counts virtualized=${virtCounters.virtualized} dedupeChecks=${virtCounters.dedupeChecks} packages=${allPackages.size} 0 ms\n`);
 
-  const tWarnings = performance.now();
+  const tWarnings = virtNow();
   if (computePeerWarnings)
     computePeerWarningsFor({project, allPackages, allResolutions, peerRequirementNodes, peerRequirements, peerWarnings});
   virtTime(`virtual.peerWarnings`, tWarnings);
