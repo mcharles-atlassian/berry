@@ -80,13 +80,16 @@ export default class RunCommand extends BaseCommand {
         ? {path: `normal`, reason: `disabled`}
         : this.topLevel || this.binariesOnly || this.inspect || this.inspectBrk || this.require
           ? {path: `normal`, reason: `flags`}
-          : afmScripts.decideRun({projectCwd, startingCwd: initCwd, name: this.scriptName});
+          // the binaries come from node_modules/.bin, which only the node-modules linker writes
+          : configuration.get(`nodeLinker`) !== `node-modules`
+            ? {path: `normal`, reason: `linker`}
+            : afmScripts.decideRun({projectCwd, startingCwd: initCwd, name: this.scriptName});
 
       const record = afmScripts.describeFastPlan(plan, {name: this.scriptName, initCwd, args: this.args});
 
       if (afmScripts.afmScriptsExplain()) {
         let normal: object | null = null;
-        if (plan.path === `normal` && record.reason !== `flags`) {
+        if (plan.path === `normal` && record.reason !== `flags` && record.reason !== `linker`) {
           const {project} = await Project.find(configuration, this.context.cwd);
           await project.restoreInstallState();
           const normalPlan = await afmScripts.planNormalRun(project, {startingCwd: initCwd, name: this.scriptName, args: this.args});

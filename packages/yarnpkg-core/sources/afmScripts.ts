@@ -9,6 +9,8 @@
 //   - its binaries: the entries of `<workspace>/node_modules/.bin`, which the node-modules linker writes for the
 //     workspace's dependencies.
 //
+// So it only applies with `nodeLinker: node-modules` (RunCommand checks).
+//
 // Everything after that is Yarn's own code: `makeScriptEnv` for the environment (with the plugins'
 // `setupScriptEnvironment` hooks), the same PATH wrappers, the plugins' `wrapScriptExecution` hooks, and
 // `@yarnpkg/shell` to run the script, so shell semantics, argument handling and globbing are unchanged.
