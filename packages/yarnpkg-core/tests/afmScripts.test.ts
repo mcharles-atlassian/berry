@@ -162,14 +162,17 @@ describe(`afmScripts`, () => {
       expect(plan.path === `fast` && plan.kind === `bin` && plan.binaryPath).toBe(path.join(location, `bin/rt.js`));
     });
 
-    it(`follows AFM root: ranges to the alias an ancestor declares`, async () => {
-      const product = {rel: `product`, manifest: {name: `@product/p`, workspaces: [`packages/*`], devDependencies: {[`tool-5`]: `npm:real-tool@5.0.0`}}};
-      const leaf = {rel: `product/packages/leaf`, manifest: {name: `leaf`, devDependencies: {[`tool-5`]: `root:*`}}};
-      const dir = await makeProject([root, product, leaf]);
-      const location = addPackage(dir, `.`, `real-tool`, {rt: `bin/rt.js`}, [`bin/rt.js`], {folder: `tool-5`});
+    it(`follows AFM root: ranges as the root-protocol plugin does (product folder first, peers ignored)`, async () => {
+      const afmRoot = {rel: `.`, manifest: {...root.manifest, name: `atlassian-frontend-monorepo`, devDependencies: {[`tool-5`]: `npm:root-tool@1.0.0`, other: `npm:root-other@1.0.0`}}};
+      const product = {rel: `product`, manifest: {name: `@product/p`, devDependencies: {[`tool-5`]: `npm:real-tool@5.0.0`}, peerDependencies: {other: `npm:peer-other@1.0.0`}}};
+      const leaf = {rel: `product/packages/leaf`, manifest: {name: `leaf`, devDependencies: {[`tool-5`]: `root:*`, other: `root:*`}}};
+      const dir = await makeProject([afmRoot, product, leaf]);
+      const tool = addPackage(dir, `.`, `real-tool`, {rt: `bin/rt.js`}, [`bin/rt.js`], {folder: `tool-5`});
+      const other = addPackage(dir, `.`, `root-other`, {ro: `bin/ro.js`}, [`bin/ro.js`], {folder: `other`});
 
-      const plan = afmScripts.decideRun({projectCwd: dir, startingCwd: path.join(dir, `product/packages/leaf`), name: `rt`});
-      expect(plan.path === `fast` && plan.kind === `bin` && plan.binaryPath).toBe(path.join(location, `bin/rt.js`));
+      const from = path.join(dir, `product/packages/leaf`);
+      expect(afmScripts.decideRun({projectCwd: dir, startingCwd: from, name: `rt`})).toMatchObject({path: `fast`, binaryPath: path.join(tool, `bin/rt.js`)});
+      expect(afmScripts.decideRun({projectCwd: dir, startingCwd: from, name: `ro`})).toMatchObject({path: `fast`, binaryPath: path.join(other, `bin/ro.js`)});
     });
 
     it(`leaves a project without the linker's state to the normal path (Yarn asks for an install)`, async () => {

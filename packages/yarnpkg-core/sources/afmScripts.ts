@@ -194,22 +194,23 @@ function findDependencyFolder(name: string, expectedName: string, fromCwd: Nativ
 }
 
 /**
- * The package a dependency installs: itself, or the target of an `npm:<name>@<range>` alias. AFM's `root:` ranges
- * take the range an ancestor's package.json gives the same name (the product root, then the repository root).
+ * The package a dependency installs: itself, or the target of an `npm:<name>@<range>` alias. A `root:` range is
+ * looked up as AFM's root-protocol plugin does: in the AFM repository, the product folder's package.json
+ * (resolutions, dependencies, devDependencies), then the root's; in another project, its root's.
  */
-function expectedPackageName(name: string, range: string, workspaceCwd: NativePath, projectCwd: NativePath) {
+function expectedPackageName(name: string, range: string, workspace: FastWorkspace, projectCwd: NativePath) {
   let effective = range;
-  for (let dir = workspaceCwd; effective.startsWith(`root:`) && dir !== projectCwd && path.dirname(dir) !== dir;) {
-    dir = path.dirname(dir);
-    const raw = readJson(path.join(dir, Filename.manifest));
-    if (raw === null)
-      continue;
-    for (const field of [`dependencies`, `devDependencies`, `optionalDependencies`, `peerDependencies`]) {
-      const candidate = raw[field]?.[name];
-      if (typeof candidate === `string`) {
-        effective = candidate;
-        break;
-      }
+
+  if (range.startsWith(`root:`)) {
+    const pick = (raw: any) => raw?.resolutions?.[name] ?? raw?.dependencies?.[name] ?? raw?.devDependencies?.[name];
+    const rootRaw = readJson(path.join(projectCwd, Filename.manifest));
+    const product = rootRaw?.name === `atlassian-frontend-monorepo`
+      ? readJson(path.join(projectCwd, workspace.relativeCwd.split(`/`)[0], Filename.manifest))
+      : null;
+
+    const found = pick(product) ?? pick(rootRaw);
+    if (typeof found === `string`) {
+      effective = found;
     }
   }
 
@@ -242,7 +243,7 @@ export function resolveWorkspaceBinaries(workspace: FastWorkspace, projectCwd: N
     const dependencies = new Map([...own.dependencies, ...own.devDependencies]);
     for (const descriptor of miscUtils.sortMap(dependencies.values(), descriptor => `${structUtils.stringifyIdent(descriptor)}@`)) {
       const name = structUtils.stringifyIdent(descriptor);
-      const found = findDependencyFolder(name, expectedPackageName(name, descriptor.range, workspace.cwd, projectCwd), workspace.cwd, projectCwd);
+      const found = findDependencyFolder(name, expectedPackageName(name, descriptor.range, workspace, projectCwd), workspace.cwd, projectCwd);
       if (found === null || found.manifest.bin.size === 0)
         continue;
 
