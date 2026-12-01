@@ -87,7 +87,7 @@ describe(`afmScripts`, () => {
     fs.symlinkSync(target, path.join(dir, at, `node_modules/.bin`, name));
   };
 
-  describe(`planRun: scripts (afm run's lookup)`, () => {
+  describe(`planRun: scripts (Yarn's lookup)`, () => {
     it(`runs the nearest package's script, from a subfolder too`, async () => {
       const dir = await makeProject([root, app, lib]);
       fs.mkdirSync(path.join(dir, `packages/app/src/deep`), {recursive: true});
@@ -97,9 +97,15 @@ describe(`afmScripts`, () => {
       expect(result.pkg.cwd).toBe(path.join(dir, `packages/app`));
     });
 
-    it(`takes the first ancestor's script when the package has none`, async () => {
+    it(`does not take an ancestor's script (Yarn does not)`, async () => {
       const dir = await makeProject([root, app, lib]);
-      expect(plan(dir, `packages/lib`, `build`)).toMatchObject({kind: `script`, script: `echo root`, pkg: {cwd: dir}});
+      expect(plan(dir, `packages/lib`, `build`).kind).toBe(`missing`);
+    });
+
+    it(`prefers the package's binary over an ancestor's script of the same name`, async () => {
+      const dir = await makeProject([{...root, manifest: {...root.manifest, scripts: {tool: `echo root tool`}}}, app, {...lib, manifest: {...lib.manifest, devDependencies: {tool: `^1.0.0`}}}]);
+      const location = addPackage(dir, `.`, `tool`, {tool: `bin/tool.js`}, [`bin/tool.js`]);
+      expect(plan(dir, `packages/lib`, `tool`)).toMatchObject({kind: `bin`, binaryPath: path.join(location, `bin/tool.js`)});
     });
 
     it(`looks only at the top-level workspace with -T, and skips scripts with -B`, async () => {
@@ -126,7 +132,7 @@ describe(`afmScripts`, () => {
     });
   });
 
-  describe(`planRun: binaries (Yarn's, then the .bin folders)`, () => {
+  describe(`planRun: binaries (Yarn's)`, () => {
     it(`runs a binary of a dependency, found where Node finds it`, async () => {
       const dir = await makeProject([root, app, lib]);
       const location = addPackage(dir, `.`, `tool`, {tool: `bin/tool.js`}, [`bin/tool.js`]);
@@ -143,12 +149,12 @@ describe(`afmScripts`, () => {
       expect(plan(dir, `packages/lib`, `tool`)).toMatchObject({binaryPath: path.join(declared, `bin/tool.js`)});
     });
 
-    it(`takes a name no dependency exposes from the nearest .bin folder`, async () => {
+    it(`does not run a binary of a package the workspace does not depend on, even from .bin`, async () => {
       const dir = await makeProject([root, app, lib]);
       const other = addPackage(dir, `.`, `other`, {other: `cli.js`}, [`cli.js`]);
       linkBin(dir, `.`, `other`, path.join(other, `cli.js`));
 
-      expect(plan(dir, `packages/lib`, `other`)).toMatchObject({kind: `bin`, binaryPath: path.join(other, `cli.js`)});
+      expect(plan(dir, `packages/lib`, `other`).kind).toBe(`missing`);
     });
 
     it(`resolves a name two dependencies expose as Yarn does (sorted by name@, the later one wins)`, async () => {
@@ -184,20 +190,6 @@ describe(`afmScripts`, () => {
       const own = {rel: `packages/own`, manifest: {name: `own`, bin: {own: `./cli.js`}}};
       const dir = await makeProject([root, own]);
       expect(plan(dir, `packages/own`, `own`)).toMatchObject({kind: `bin`, binaryPath: path.join(dir, `packages/own/cli.js`)});
-    });
-  });
-
-  describe(`binFolders`, () => {
-    it(`lists the .bin folders of folders with a package.json, nearest first`, async () => {
-      const dir = await makeProject([root, app]);
-      fs.mkdirSync(path.join(dir, `node_modules/.bin`), {recursive: true});
-      fs.mkdirSync(path.join(dir, `packages/node_modules/.bin`), {recursive: true});
-      fs.mkdirSync(path.join(dir, `packages/app/node_modules/.bin`), {recursive: true});
-
-      expect(afmScripts.binFolders(path.join(dir, `packages/app`), dir)).toEqual([
-        path.join(dir, `packages/app/node_modules/.bin`),
-        path.join(dir, `node_modules/.bin`),
-      ]);
     });
   });
 

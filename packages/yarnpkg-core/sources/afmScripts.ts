@@ -1,28 +1,21 @@
-// `yarn run <name>`, `yarn <name>` and `yarn workspace <workspace> <name>` the way `afm run` and `afm workspace` run
-// scripts, without loading the project (AFM).
+// `yarn run <name>`, `yarn <name>` and `yarn workspace <workspace> <name>` without loading the project (AFM).
 //
 // The normal path loads the whole project and restores the install state before it runs anything (about 3.5 s in
 // AFM). With the `enableAfmScriptsFastPath` setting (plugin-essentials, off by default) these commands never load
-// it. As `afm run`:
+// it, and pick what Yarn picks:
 //
-//   - scripts: the first package.json with that script, from the cwd up to the project root (-T: the root only);
-//   - they run as `sh -c '<script> "$@"' afm-script <args...>` in that package's folder (`"$@"` is not added when the
-//     script already uses it);
-//   - PATH: the `node_modules/.bin` folder of each folder with a package.json from the cwd up to the project root,
-//     nearest first.
+//   - lookup (Yarn's order): the nearest package.json's script (-T: the root's), else a binary of its dependencies,
+//     else a colon script that exactly one workspace of yarn.lock defines;
+//   - binaries: the package's own bins and those of its dependencies and devDependencies, as Yarn picks them (each
+//     found where Node finds it from the package, a later `name@` winning a name, AFM's `root:` ranges followed);
+//   - environment: Yarn's `makeScriptEnv` (INIT_CWD, PROJECT_CWD, npm_*, the `node` / `yarn` / `run` wrappers and
+//     the package's binaries on PATH), and plugins' `setupScriptEnvironment` and `wrapScriptExecution` hooks with a
+//     minimal project (a hook that reads more of it is an error);
+//   - node binaries run with Yarn's node (and --inspect / --require) in the cwd; errors are Yarn's;
+//   - `yarn workspace <name> <command>` runs any Yarn command in the folder yarn.lock gives.
 //
-// Where `afm run` has nothing or differs, Yarn's behaviour stays:
-//
-//   - binaries (`yarn <bin>`, and first on a script's PATH): the bins of the package's dependencies and
-//     devDependencies, as Yarn picks them. A `.bin` folder holds the bin the hoister placed there, often another
-//     package or version than the one the package depends on (AFM: playwright, jest, webpack, prettier). A name none
-//     of them has comes from the `.bin` folders. Node bins run with Yarn's node (and --inspect / --require) in the cwd;
-//   - a colon script that no ancestor defines runs where exactly one workspace of yarn.lock defines it;
-//   - the environment is Yarn's (`makeScriptEnv`: INIT_CWD, PROJECT_CWD, npm_*, the `node` / `yarn` / `run`
-//     wrappers), and plugins' `setupScriptEnvironment` and `wrapScriptExecution` hooks run with a minimal project
-//     (a hook that reads more of it is an error);
-//   - `yarn workspace <name> <command>` runs any Yarn command, in the folder yarn.lock gives;
-//   - errors are Yarn's.
+// Scripts run as `afm run` runs them: `sh -c '<script> "$@"' afm-script <args...>` in the package's folder (`"$@"`
+// is not added when the script already uses it), not with Yarn's shell.
 //
 // As with any setting, `YARN_ENABLE_AFM_SCRIPTS_FAST_PATH=0` (or 1) overrides it for one call.
 
@@ -153,19 +146,6 @@ export function loadPackage(cwd: NativePath, projectCwd: NativePath): FastPackag
 
 // --- Binaries ---------------------------------------------------------------------------------------------
 
-/** `afm run`'s PATH: the `node_modules/.bin` folder of each folder with a package.json from `cwd` up to the project, nearest first */
-export function binFolders(cwd: NativePath, projectCwd: NativePath): Array<NativePath> {
-  const folders: Array<NativePath> = [];
-  for (let dir = path.resolve(cwd); ; dir = path.dirname(dir)) {
-    const folder = path.join(dir, `node_modules/.bin`);
-    if (fs.existsSync(path.join(dir, Filename.manifest)) && fs.existsSync(folder))
-      folders.push(folder);
-    if (dir === projectCwd || path.dirname(dir) === dir) {
-      return folders;
-    }
-  }
-}
-
 /** A package.json's `bin` field, as Manifest reads it */
 function binEntries(raw: {[key: string]: any}): Array<[string, string]> {
   if (typeof raw.bin === `string`) {
@@ -282,26 +262,10 @@ export function yarnBinaries(pkg: FastPackage, projectCwd: NativePath): scriptUt
 
 export type FastBinary = {binaryPath: NativePath, isNodeScript: boolean};
 
-/** `yarn <bin>`: Yarn's binary for the package, else the first in `afm run`'s PATH folders */
-export function findBinary(name: string, pkg: FastPackage, {cwd, projectCwd}: {cwd: NativePath, projectCwd: NativePath}): FastBinary | null {
-  if (name === `` || name === `.` || name === `..` || name.includes(`/`) || name.includes(`\\`))
-    return null;
-
+/** `yarn <bin>`: the package's binary as Yarn picks it */
+export function findBinary(name: string, pkg: FastPackage, projectCwd: NativePath): FastBinary | null {
   const binary = yarnBinaries(pkg, projectCwd).get(name);
-  if (binary)
-    return {binaryPath: binary[1], isNodeScript: binary[2]};
-
-  for (const folder of binFolders(cwd, projectCwd)) {
-    let binaryPath: NativePath;
-    try {
-      binaryPath = fs.realpathSync(path.join(folder, name));
-    } catch {
-      continue;
-    }
-    return {binaryPath, isNodeScript: scriptUtils.isNodeScript(npath.toPortablePath(binaryPath))};
-  }
-
-  return null;
+  return binary ? {binaryPath: binary[1], isNodeScript: binary[2]} : null;
 }
 
 // --- Colon scripts ----------------------------------------------------------------------------------------
@@ -346,19 +310,7 @@ export type PlanOptions = {
   binariesOnly?: boolean;
 };
 
-/** The first package.json with the script, from `startingCwd` up to the project (`afm run`'s lookup) */
-export function findScript(startingCwd: NativePath, projectCwd: NativePath, name: string): FastPackage | null {
-  for (let dir = path.resolve(startingCwd); ; dir = path.dirname(dir)) {
-    const pkg = fs.existsSync(path.join(dir, Filename.manifest)) ? loadPackage(dir, projectCwd) : null;
-    if (pkg?.scripts.has(name))
-      return pkg;
-    if (dir === projectCwd || path.dirname(dir) === dir) {
-      return null;
-    }
-  }
-}
-
-/** What `yarn run <name>` runs: `afm run`'s script, else a binary of the nearest package, else a colon script defined once */
+/** What `yarn run <name>` runs, in RunCommand's order: the package's script, its binary, a colon script defined once */
 export function planRun({projectCwd, startingCwd, name, topLevel = false, binariesOnly = false}: PlanOptions): FastPlan {
   const packageCwd = topLevel ? projectCwd : findPackageCwd(startingCwd, projectCwd);
   const pkg = loadPackage(packageCwd, projectCwd);
@@ -366,13 +318,13 @@ export function planRun({projectCwd, startingCwd, name, topLevel = false, binari
     throw new UsageError(`Couldn't read ${path.join(packageCwd, Filename.manifest)}`);
 
   if (!binariesOnly) {
-    const owner = topLevel ? (pkg.scripts.has(name) ? pkg : null) : findScript(startingCwd, projectCwd, name);
-    if (owner) {
-      return {kind: `script`, pkg: owner, scriptName: name, script: owner.scripts.get(name)!};
+    const script = pkg.scripts.get(name);
+    if (typeof script !== `undefined`) {
+      return {kind: `script`, pkg, scriptName: name, script};
     }
   }
 
-  const binary = findBinary(name, pkg, {cwd: topLevel ? projectCwd : startingCwd, projectCwd});
+  const binary = findBinary(name, pkg, projectCwd);
   if (binary)
     return {kind: `bin`, pkg, binName: name, ...binary};
 
@@ -511,12 +463,8 @@ export async function executeFastPlan(plan: Exclude<FastPlan, {kind: `missing`}>
     const {pkg} = plan;
     const project = makeProjectStub(configuration, projectCwd, pkg);
 
-    // PATH: Yarn's wrappers and the package's binaries (in binFolder), then `afm run`'s folders, then the inherited PATH
-    const inherited = configuration.env.PATH ?? process.env.PATH;
-    const baseEnv = {...configuration.env, PATH: [...binFolders(cwd, projectCwd), ...inherited ? [inherited] : []].join(npath.delimiter)};
-
     if (plan.kind === `bin`) {
-      const env = await scriptUtils.makeScriptEnv({project, locator: pkg.locator, binFolder, baseEnv});
+      const env = await scriptUtils.makeScriptEnv({project, locator: pkg.locator, binFolder});
       await scriptUtils.installBinaries(binFolder, yarnBinaries(pkg, projectCwd));
 
       const result = plan.isNodeScript
@@ -526,10 +474,11 @@ export async function executeFastPlan(plan: Exclude<FastPlan, {kind: `missing`}>
       return result.code;
     }
 
-    const env = await scriptUtils.makeScriptEnv({project, locator: pkg.locator, binFolder, lifecycleScript: plan.scriptName, baseEnv});
+    const env = await scriptUtils.makeScriptEnv({project, locator: pkg.locator, binFolder, lifecycleScript: plan.scriptName});
     await scriptUtils.installBinaries(binFolder, yarnBinaries(pkg, projectCwd));
 
-    const scriptCwd = npath.toPortablePath(pkg.cwd);
+    // as Yarn: the package's real folder
+    const scriptCwd = ppath.dirname(await xfs.realpathPromise(npath.toPortablePath(pkg.manifestPath)));
     const {script, scriptName} = plan;
 
     const realExecutor = async () => {

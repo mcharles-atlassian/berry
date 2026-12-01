@@ -150,8 +150,8 @@
     },
     "enableAfmScriptsFastPath": {
       "_package": "@yarnpkg/plugin-essentials",
-      "title": "Define whether `yarn run` and `yarn workspace` run scripts the way `afm run` does, without loading the project (AFM).",
-      "description": "If true, `yarn run`, `yarn <script>` and `yarn workspace <name> <command>` never load the project: scripts are found as `afm run` finds them (the first package.json with the script from the cwd up) and run with `sh -c`, with the package's binaries (as Yarn picks them) and the `node_modules/.bin` folders on PATH. Needs the node-modules linker.",
+      "title": "Define whether `yarn run` and `yarn workspace` skip loading the project and run scripts with `sh -c` (AFM).",
+      "description": "If true, `yarn run`, `yarn <script>` and `yarn workspace <name> <command>` never load the project: they pick the same script and binaries as Yarn from the package.json files and yarn.lock, and run scripts with `sh -c` as `afm run` does. Needs the node-modules linker.",
       "type": "boolean",
       "default": false
     },
