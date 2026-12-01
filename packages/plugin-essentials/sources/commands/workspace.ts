@@ -1,6 +1,7 @@
 import {WorkspaceRequiredError, BaseCommand} from '@yarnpkg/cli';
 import {Configuration, Project}              from '@yarnpkg/core';
-import {structUtils}                         from '@yarnpkg/core';
+import {afmScripts, structUtils}             from '@yarnpkg/core';
+import {npath}                               from '@yarnpkg/fslib';
 import {Command, Option, Usage, UsageError}  from 'clipanion';
 
 // eslint-disable-next-line arca/no-default-export
@@ -31,6 +32,22 @@ export default class WorkspaceCommand extends BaseCommand {
 
   async execute() {
     const configuration = await Configuration.find(this.context.cwd, this.context.plugins);
+
+    // AFM's fast path: the workspace's folder comes from yarn.lock, without loading the project
+    if (configuration.projectCwd !== null && afmScripts.afmScriptsEnabled()) {
+      const decision = afmScripts.decideWorkspace({
+        projectCwd: npath.fromPortablePath(configuration.projectCwd),
+        startingCwd: npath.fromPortablePath(this.context.cwd),
+        name: this.workspaceName,
+      });
+
+      afmScripts.logDecision({command: `workspace`, name: this.workspaceName, initCwd: npath.fromPortablePath(this.context.cwd), args: [this.commandName, ...this.args], ...decision});
+
+      if (decision.path === `fast`) {
+        return this.cli.run([this.commandName, ...this.args], {cwd: npath.toPortablePath(decision.cwd)});
+      }
+    }
+
     const {project, workspace: cwdWorkspace} = await Project.find(configuration, this.context.cwd);
 
     if (!cwdWorkspace)

@@ -644,7 +644,10 @@ type GetPackageAccessibleBinariesOptions = {
 };
 
 type Binary = [Locator, NativePath, boolean];
-type PackageAccessibleBinaries = Map<string, Binary>;
+/**
+ * @internal
+ */
+export type PackageAccessibleBinaries = Map<string, Binary>;
 
 /**
  * Return the binaries that can be accessed by the specified package
@@ -728,7 +731,10 @@ export async function getWorkspaceAccessibleBinaries(workspace: Workspace) {
   return await getPackageAccessibleBinaries(workspace.anchoredLocator, {project: workspace.project});
 }
 
-async function installBinaries(target: PortablePath, binaries: PackageAccessibleBinaries) {
+/**
+ * @internal (the AFM script fast path writes the same wrappers)
+ */
+export async function installBinaries(target: PortablePath, binaries: PackageAccessibleBinaries) {
   await Promise.all(
     Array.from(binaries, ([binaryName, [, binaryPath, isScript]]) => {
       return isScript

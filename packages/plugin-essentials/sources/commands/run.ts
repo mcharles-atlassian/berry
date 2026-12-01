@@ -1,6 +1,7 @@
 import {BaseCommand, pluginCommands}        from '@yarnpkg/cli';
 import {Configuration, Project, Workspace}  from '@yarnpkg/core';
-import {scriptUtils, structUtils}           from '@yarnpkg/core';
+import {afmScripts, scriptUtils, structUtils} from '@yarnpkg/core';
+import {npath}                             from '@yarnpkg/fslib';
 import {Command, Option, Usage, UsageError} from 'clipanion';
 
 // eslint-disable-next-line arca/no-default-export
@@ -68,6 +69,57 @@ export default class RunCommand extends BaseCommand {
 
   async execute() {
     const configuration = await Configuration.find(this.context.cwd, this.context.plugins);
+
+    // AFM's fast path: find the workspace and its binaries without loading the project, then run the script as
+    // below (same environment, hooks and shell). Anything it cannot place takes the normal path.
+    if (configuration.projectCwd !== null && (afmScripts.afmScriptsEnabled() || afmScripts.afmScriptsExplain() || process.env[afmScripts.AFM_SCRIPTS_LOG_ENV])) {
+      const projectCwd = npath.fromPortablePath(configuration.projectCwd);
+      const initCwd = npath.fromPortablePath(this.context.cwd);
+
+      const plan: afmScripts.FastPlan = !afmScripts.afmScriptsEnabled()
+        ? {path: `normal`, reason: `disabled`}
+        : this.topLevel || this.binariesOnly || this.inspect || this.inspectBrk || this.require
+          ? {path: `normal`, reason: `flags`}
+          : afmScripts.decideRun({projectCwd, startingCwd: initCwd, name: this.scriptName});
+
+      const record = afmScripts.describeFastPlan(plan, {name: this.scriptName, initCwd, args: this.args});
+
+      if (afmScripts.afmScriptsExplain()) {
+        let normal: object | null = null;
+        if (plan.path === `normal` && record.reason !== `flags`) {
+          const {project} = await Project.find(configuration, this.context.cwd);
+          await project.restoreInstallState();
+          const normalPlan = await afmScripts.planNormalRun(project, {startingCwd: initCwd, name: this.scriptName, args: this.args});
+          delete normalPlan.binaries;
+          normal = normalPlan;
+        }
+
+        this.context.stderr.write(`${JSON.stringify({...record, normal})}\n`);
+        return 0;
+      }
+
+      afmScripts.logDecision(record);
+
+      if (plan.path === `fast`) {
+        try {
+          return await afmScripts.executeFastPlan(plan, {
+            configuration,
+            projectCwd,
+            cwd: initCwd,
+            args: this.args,
+            stdin: this.context.stdin,
+            stdout: this.context.stdout,
+            stderr: this.context.stderr,
+          });
+        } catch (error) {
+          if (!(error instanceof afmScripts.FastPathNotStarted))
+            throw error;
+
+          afmScripts.logDecision({...record, path: `normal`, reason: error.reason});
+        }
+      }
+    }
+
     const {project, workspace, locator} = await Project.find(configuration, this.context.cwd);
 
     await project.restoreInstallState();
