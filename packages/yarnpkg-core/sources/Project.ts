@@ -601,7 +601,28 @@ export class Project {
   }
 
   get topLevelWorkspace() {
+    // Read once per dependency during resolution (by the resolutions hook): the lookup key is worked out once
+    if (virtFast) {
+      if (this.topLevelWorkspaceKey === null || this.topLevelWorkspaceKey.cwd !== this.cwd)
+        this.topLevelWorkspaceKey = {cwd: this.cwd, key: this.normalizeWorkspaceCwd(this.cwd)};
+
+      const workspace = this.workspacesByCwd.get(this.topLevelWorkspaceKey.key);
+      if (workspace) {
+        return workspace;
+      }
+    }
+
     return this.getWorkspaceByCwd(this.cwd);
+  }
+
+  private topLevelWorkspaceKey: {cwd: PortablePath, key: PortablePath} | null = null;
+
+  private normalizeWorkspaceCwd(workspaceCwd: PortablePath) {
+    if (!ppath.isAbsolute(workspaceCwd))
+      workspaceCwd = ppath.resolve(this.cwd, workspaceCwd);
+
+    return ppath.normalize(workspaceCwd)
+      .replace(/\/+$/, ``) as PortablePath;
   }
 
   tryWorkspaceByCwd(workspaceCwd: PortablePath) {
