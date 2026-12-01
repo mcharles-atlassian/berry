@@ -538,7 +538,8 @@ export function describeFastPlan(plan: FastPlan, {name, initCwd, args}: {name: s
 
 export function logDecision(record: object, env: NodeJS.ProcessEnv = process.env) {
   // TEST ONLY (AFM CI trial): one marker line per decision on stderr, read back from the step logs
-  if (env.CI)
+  // only for calls a step makes itself: a script's own nested `yarn` (npm_lifecycle_event set) may have its stderr checked
+  if (env.CI && !env.npm_lifecycle_event)
     process.stderr.write(`[afm-yarn-scripts] ${JSON.stringify({step: env.BITBUCKET_STEP_UUID, ...record})}\n`);
 
   const file = env[AFM_SCRIPTS_LOG_ENV];
