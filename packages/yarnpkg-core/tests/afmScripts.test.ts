@@ -162,6 +162,16 @@ describe(`afmScripts`, () => {
       expect(plan.path === `fast` && plan.kind === `bin` && plan.binaryPath).toBe(path.join(location, `bin/rt.js`));
     });
 
+    it(`follows AFM root: ranges to the alias an ancestor declares`, async () => {
+      const product = {rel: `product`, manifest: {name: `@product/p`, workspaces: [`packages/*`], devDependencies: {[`tool-5`]: `npm:real-tool@5.0.0`}}};
+      const leaf = {rel: `product/packages/leaf`, manifest: {name: `leaf`, devDependencies: {[`tool-5`]: `root:*`}}};
+      const dir = await makeProject([root, product, leaf]);
+      const location = addPackage(dir, `.`, `real-tool`, {rt: `bin/rt.js`}, [`bin/rt.js`], {folder: `tool-5`});
+
+      const plan = afmScripts.decideRun({projectCwd: dir, startingCwd: path.join(dir, `product/packages/leaf`), name: `rt`});
+      expect(plan.path === `fast` && plan.kind === `bin` && plan.binaryPath).toBe(path.join(location, `bin/rt.js`));
+    });
+
     it(`leaves a project without the linker's state to the normal path (Yarn asks for an install)`, async () => {
       const dir = await makeProject([root, app], {installed: false});
       expect(afmScripts.decideRun({projectCwd: dir, startingCwd: path.join(dir, `packages/app`), name: `build`})).toEqual({path: `normal`, reason: `not-installed`});

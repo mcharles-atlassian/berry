@@ -193,8 +193,28 @@ function findDependencyFolder(name: string, expectedName: string, fromCwd: Nativ
   }
 }
 
-/** The package a dependency installs: itself, or the target of an `npm:<name>@<range>` alias */
-const aliasTarget = (name: string, range: string) => range.match(/^npm:((?:@[^/@]+\/)?[^@/]+)@/)?.[1] ?? name;
+/**
+ * The package a dependency installs: itself, or the target of an `npm:<name>@<range>` alias. AFM's `root:` ranges
+ * take the range an ancestor's package.json gives the same name (the product root, then the repository root).
+ */
+function expectedPackageName(name: string, range: string, workspaceCwd: NativePath, projectCwd: NativePath) {
+  let effective = range;
+  for (let dir = workspaceCwd; effective.startsWith(`root:`) && dir !== projectCwd && path.dirname(dir) !== dir;) {
+    dir = path.dirname(dir);
+    const raw = readJson(path.join(dir, Filename.manifest));
+    if (raw === null)
+      continue;
+    for (const field of [`dependencies`, `devDependencies`, `optionalDependencies`, `peerDependencies`]) {
+      const candidate = raw[field]?.[name];
+      if (typeof candidate === `string`) {
+        effective = candidate;
+        break;
+      }
+    }
+  }
+
+  return effective.match(/^npm:((?:@[^/@]+\/)?[^@/]+)@/)?.[1] ?? name;
+}
 
 /**
  * getPackageAccessibleBinaries for a workspace, without the project: its own bins, then those of each dependency
@@ -222,7 +242,7 @@ export function resolveWorkspaceBinaries(workspace: FastWorkspace, projectCwd: N
     const dependencies = new Map([...own.dependencies, ...own.devDependencies]);
     for (const descriptor of miscUtils.sortMap(dependencies.values(), descriptor => `${structUtils.stringifyIdent(descriptor)}@`)) {
       const name = structUtils.stringifyIdent(descriptor);
-      const found = findDependencyFolder(name, aliasTarget(name, descriptor.range), workspace.cwd, projectCwd);
+      const found = findDependencyFolder(name, expectedPackageName(name, descriptor.range, workspace.cwd, projectCwd), workspace.cwd, projectCwd);
       if (found === null || found.manifest.bin.size === 0)
         continue;
 
