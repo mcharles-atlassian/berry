@@ -6,8 +6,9 @@
 //
 //   - the workspace: the nearest folder with a package.json (as `Project.find` does), which must be one of the
 //     `name@workspace:path` resolutions in yarn.lock, under the same name;
-//   - its binaries: the entries of `<workspace>/node_modules/.bin`, which the node-modules linker writes for the
-//     workspace's dependencies.
+//   - its binaries: its own `bin` entries and those of its dependencies and devDependencies, each dependency found
+//     where Node finds it from the workspace (which is where the node-modules linker placed it for that
+//     workspace).
 //
 // So it only applies with `nodeLinker: node-modules` (RunCommand checks).
 //
@@ -31,6 +32,7 @@ import path                                                   from 'path';
 import {Readable, Writable}                                   from 'stream';
 
 import type {Configuration}                                   from './Configuration';
+import {Manifest}                                             from './Manifest';
 import type {Project}                                         from './Project';
 import * as execUtils                                         from './execUtils';
 import * as miscUtils                                         from './miscUtils';
@@ -161,37 +163,77 @@ export type FastBinaries = Map<string, [null, NativePath, boolean]>;
 
 const binariesCache = new Map<NativePath, FastBinaries>();
 
-/** The binaries in `<workspace>/node_modules/.bin`, in `getPackageAccessibleBinaries`'s shape (path joined, not realpath'd) */
-export function readWorkspaceBinaries(workspaceCwd: NativePath): FastBinaries {
-  const cached = binariesCache.get(workspaceCwd);
+const loadManifest = (manifestPath: string): Manifest | null => {
+  const raw = readJson(manifestPath);
+  if (raw === null || typeof raw !== `object`)
+    return null;
+
+  const manifest = new Manifest();
+  try {
+    manifest.load(raw);
+  } catch {
+    return null;
+  }
+  return manifest;
+};
+
+/** Where Node (and so the node-modules hoister's layout) finds `name` from `fromCwd`, up to the project root */
+function findDependencyFolder(name: string, fromCwd: NativePath, projectCwd: NativePath): NativePath | null {
+  for (let dir = fromCwd; ; dir = path.dirname(dir)) {
+    const candidate = path.join(dir, `node_modules`, name);
+    if (fs.existsSync(path.join(candidate, Filename.manifest)))
+      return candidate;
+    if (dir === projectCwd || path.dirname(dir) === dir)
+      return null;
+  }
+}
+
+/**
+ * getPackageAccessibleBinaries for a workspace, without the project: its own bins, then those of each dependency
+ * and devDependency (in WorkspaceResolver's order; a later one wins a name), each dependency found where Node
+ * finds it from the workspace. Dependencies that are not installed are skipped, as Yarn skips them.
+ */
+export function resolveWorkspaceBinaries(workspace: FastWorkspace, projectCwd: NativePath): FastBinaries {
+  const cached = binariesCache.get(workspace.cwd);
   if (cached)
     return cached;
 
   const binaries: FastBinaries = new Map();
-  const binDir = path.join(workspaceCwd, `node_modules/.bin`);
-
-  let entries: Array<string> = [];
-  try {
-    entries = fs.readdirSync(binDir);
-  } catch {}
-
-  for (const name of entries.sort()) {
-    const linkPath = path.join(binDir, name);
-    let target: string;
-    try {
-      const stat = fs.lstatSync(linkPath);
-      target = stat.isSymbolicLink() ? path.resolve(binDir, fs.readlinkSync(linkPath)) : linkPath;
-      if (!fs.statSync(target).isFile()) {
-        continue;
-      }
-    } catch {
-      // a dangling link: Yarn would not list a binary it cannot find either
-      continue;
+  const addBins = (manifest: Manifest, location: NativePath) => {
+    for (const [name, target] of manifest.bin) {
+      const binaryPath = path.resolve(location, npath.fromPortablePath(target));
+      binaries.set(name, [null, binaryPath, scriptUtils.isNodeScript(npath.toPortablePath(binaryPath))]);
     }
-    binaries.set(name, [null, target, scriptUtils.isNodeScript(npath.toPortablePath(target))]);
+  };
+
+  const own = loadManifest(workspace.manifestPath);
+  if (own !== null) {
+    addBins(own, workspace.cwd);
+
+    const dependencies = new Map([...own.dependencies, ...own.devDependencies]);
+    for (const descriptor of dependencies.values()) {
+      const name = structUtils.stringifyIdent(descriptor);
+      const folder = findDependencyFolder(name, workspace.cwd, projectCwd);
+      if (folder === null)
+        continue;
+
+      const manifest = loadManifest(path.join(folder, Filename.manifest));
+      if (manifest === null || manifest.bin.size === 0)
+        continue;
+
+      // workspaces are linked into node_modules; Yarn locates them at their own folder
+      let location = folder;
+      try {
+        if (fs.lstatSync(folder).isSymbolicLink()) {
+          location = fs.realpathSync(folder);
+        }
+      } catch {}
+
+      addBins(manifest, location);
+    }
   }
 
-  binariesCache.set(workspaceCwd, binaries);
+  binariesCache.set(workspace.cwd, binaries);
   return binaries;
 }
 
@@ -229,14 +271,10 @@ export function decideRun({projectCwd, startingCwd, name}: DecideOptions): FastP
   if (typeof script !== `undefined`)
     return {path: `fast`, kind: `script`, workspace, scriptName: name, script};
 
-  // 2. a binary of one of its dependencies (or its own)
-  const binary = readWorkspaceBinaries(workspace.cwd).get(name);
+  // 2. a binary of the workspace or one of its dependencies
+  const binary = resolveWorkspaceBinaries(workspace, projectCwd).get(name);
   if (binary)
     return {path: `fast`, kind: `bin`, workspace, binName: name, binaryPath: binary[1], isScript: binary[2]};
-
-  // Yarn also lists the workspace's own `bin` entries; the linker may not have written those to its .bin
-  if (workspace.raw.bin && typeof workspace.raw.bin === `object` && Object.hasOwn(workspace.raw.bin, name))
-    return {path: `normal`, reason: `own-bin`};
 
   // 3. a script with a colon defined by exactly one workspace of the project
   if (name.includes(`:`)) {
@@ -395,7 +433,7 @@ export async function executeFastPlan(plan: FastPlan & {path: `fast`}, {configur
     return await xfs.mktempPromise(async binFolder => {
       const project = makeProjectStub(configuration, projectCwd, plan.workspace);
       const locator = plan.workspace.locator;
-      const binaries = readWorkspaceBinaries(plan.workspace.cwd) as unknown as scriptUtils.PackageAccessibleBinaries;
+      const binaries = resolveWorkspaceBinaries(plan.workspace, projectCwd) as unknown as scriptUtils.PackageAccessibleBinaries;
 
       if (plan.kind === `bin`) {
         const env = await scriptUtils.makeScriptEnv({project, locator, binFolder});

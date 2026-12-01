@@ -135,7 +135,7 @@ export default class AfmScriptsExplainCommand extends BaseCommand {
     if (plan.path === `normal`) {
       fast = {path: `normal`, reason: plan.reason, kind: null, cwd: null, script: null, appendArgs: null, args, bin: null, resolved: null};
     } else {
-      const fastBinaries = new Map([...afmScripts.readWorkspaceBinaries(plan.workspace.cwd)].map(([k, v]) => [k, v[1]] as const));
+      const fastBinaries = new Map([...afmScripts.resolveWorkspaceBinaries(plan.workspace, projectCwd)].map(([k, v]) => [k, v[1]] as const));
 
       if (plan.kind === `bin`) {
         fast = {path: `fast`, reason: plan.kind, kind: `bin`, cwd: fastCwd, script: plan.binName, appendArgs: false, args, bin: real(plan.binaryPath), resolved: real(plan.binaryPath)};

@@ -32,18 +32,21 @@ async function makeProject(workspaces: Array<Workspace>, {lock = workspaces}: {l
   return fs.realpathSync(dir);
 }
 
-function addBin(dir: string, workspaceRel: string, name: string, target: string, contents = `#!/usr/bin/env node\n`) {
-  const targetPath = path.join(dir, target);
-  fs.mkdirSync(path.dirname(targetPath), {recursive: true});
-  fs.writeFileSync(targetPath, contents, {mode: 0o755});
-  const binDir = path.join(dir, workspaceRel, `node_modules/.bin`);
-  fs.mkdirSync(binDir, {recursive: true});
-  fs.symlinkSync(path.relative(binDir, targetPath), path.join(binDir, name));
+/** Installs a package exposing `bin` at `<dir>/<at>/node_modules/<name>` (where the hoister would have put it) */
+function addPackage(dir: string, at: string, name: string, bin: {[key: string]: string} | string, files: Array<string>) {
+  const location = path.join(dir, at, `node_modules`, name);
+  fs.mkdirSync(location, {recursive: true});
+  fs.writeFileSync(path.join(location, `package.json`), JSON.stringify({name, version: `1.0.0`, bin}));
+  for (const file of files) {
+    fs.mkdirSync(path.dirname(path.join(location, file)), {recursive: true});
+    fs.writeFileSync(path.join(location, file), `#!/usr/bin/env node\n`, {mode: 0o755});
+  }
+  return location;
 }
 
 const root = {rel: `.`, manifest: {name: `root`, private: true, workspaces: [`packages/*`], scripts: {build: `echo root`, [`lint:all`]: `echo lint`}}};
 const app = {rel: `packages/app`, manifest: {name: `@scope/app`, version: `1.2.3`, scripts: {build: `tsc -p .`, test: `jest`}}};
-const lib = {rel: `packages/lib`, manifest: {name: `lib`, scripts: {}}};
+const lib = {rel: `packages/lib`, manifest: {name: `lib`, scripts: {}, devDependencies: {tool: `^1.0.0`, [`@scope/app`]: `workspace:^`}}};
 
 describe(`afmScripts`, () => {
   describe(`afmScriptsEnabled`, () => {
@@ -95,36 +98,53 @@ describe(`afmScripts`, () => {
       expect(plan).toEqual({path: `normal`, reason: `not-found`});
     });
 
-    it(`runs a binary from the workspace's node_modules/.bin when there is no script`, async () => {
+    it(`runs a binary of a dependency, found where Node finds it (hoisted to the root here)`, async () => {
       const dir = await makeProject([root, app, lib]);
-      addBin(dir, `packages/lib`, `tool`, `node_modules/tool/bin/tool.js`);
+      const location = addPackage(dir, `.`, `tool`, {tool: `bin/tool.js`}, [`bin/tool.js`]);
 
       const plan = afmScripts.decideRun({projectCwd: dir, startingCwd: path.join(dir, `packages/lib`), name: `tool`});
-      expect(plan).toMatchObject({path: `fast`, kind: `bin`, binName: `tool`, binaryPath: path.join(dir, `node_modules/tool/bin/tool.js`), isScript: true});
+      expect(plan).toMatchObject({path: `fast`, kind: `bin`, binName: `tool`, binaryPath: path.join(location, `bin/tool.js`), isScript: true});
+    });
+
+    it(`prefers the copy nested in the workspace over a hoisted one`, async () => {
+      const dir = await makeProject([root, app, lib]);
+      addPackage(dir, `.`, `tool`, {tool: `bin/tool.js`}, [`bin/tool.js`]);
+      const nested = addPackage(dir, `packages/lib`, `tool`, {tool: `bin/tool.js`}, [`bin/tool.js`]);
+
+      const plan = afmScripts.decideRun({projectCwd: dir, startingCwd: path.join(dir, `packages/lib`), name: `tool`});
+      expect(plan.path === `fast` && plan.kind === `bin` && plan.binaryPath).toBe(path.join(nested, `bin/tool.js`));
+    });
+
+    it(`does not see binaries of packages the workspace does not depend on`, async () => {
+      const dir = await makeProject([root, app, lib]);
+      addPackage(dir, `.`, `other`, {other: `bin/other.js`}, [`bin/other.js`]);
+
+      expect(afmScripts.decideRun({projectCwd: dir, startingCwd: path.join(dir, `packages/lib`), name: `other`})).toEqual({path: `normal`, reason: `not-found`});
+    });
+
+    it(`names a string bin after the package, and reads workspace dependencies from their own folder`, async () => {
+      const appWithBin = {rel: `packages/app`, manifest: {...app.manifest, bin: `./cli.js`}};
+      const dir = await makeProject([root, appWithBin, lib]);
+      fs.mkdirSync(path.join(dir, `node_modules/@scope`), {recursive: true});
+      fs.symlinkSync(`../../packages/app`, path.join(dir, `node_modules/@scope/app`));
+
+      const plan = afmScripts.decideRun({projectCwd: dir, startingCwd: path.join(dir, `packages/lib`), name: `app`});
+      expect(plan).toMatchObject({path: `fast`, kind: `bin`, binaryPath: path.join(dir, `packages/app/cli.js`)});
     });
 
     it(`prefers the workspace's script over a binary of the same name`, async () => {
       const dir = await makeProject([root, app, lib]);
-      addBin(dir, `packages/app`, `test`, `node_modules/test/bin/test.js`);
+      fs.writeFileSync(path.join(dir, `packages/lib/package.json`), JSON.stringify({...lib.manifest, scripts: {tool: `echo script`}}));
+      addPackage(dir, `.`, `tool`, {tool: `bin/tool.js`}, [`bin/tool.js`]);
 
-      const plan = afmScripts.decideRun({projectCwd: dir, startingCwd: path.join(dir, `packages/app`), name: `test`});
-      expect(plan).toMatchObject({path: `fast`, kind: `script`, script: `jest`});
+      expect(afmScripts.decideRun({projectCwd: dir, startingCwd: path.join(dir, `packages/lib`), name: `tool`})).toMatchObject({path: `fast`, kind: `script`, script: `echo script`});
     });
 
-    it(`skips a dangling .bin entry`, async () => {
-      const dir = await makeProject([root, app, lib]);
-      const binDir = path.join(dir, `packages/lib/node_modules/.bin`);
-      fs.mkdirSync(binDir, {recursive: true});
-      fs.symlinkSync(`../gone/bin.js`, path.join(binDir, `gone`));
-
-      expect(afmScripts.decideRun({projectCwd: dir, startingCwd: path.join(dir, `packages/lib`), name: `gone`}).path).toBe(`normal`);
-    });
-
-    it(`leaves the workspace's own bin entries to the normal path`, async () => {
+    it(`runs the workspace's own bin entries`, async () => {
       const own = {rel: `packages/own`, manifest: {name: `own`, bin: {own: `./cli.js`}}};
       const dir = await makeProject([root, own]);
 
-      expect(afmScripts.decideRun({projectCwd: dir, startingCwd: path.join(dir, `packages/own`), name: `own`})).toEqual({path: `normal`, reason: `own-bin`});
+      expect(afmScripts.decideRun({projectCwd: dir, startingCwd: path.join(dir, `packages/own`), name: `own`})).toMatchObject({path: `fast`, kind: `bin`, binaryPath: path.join(dir, `packages/own/cli.js`)});
     });
 
     it(`runs a colon script defined by exactly one workspace`, async () => {
