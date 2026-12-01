@@ -182,39 +182,46 @@ const loadManifest = (manifestPath: string): Manifest | null => {
  * whose package.json names another package is skipped: leftovers of older installs (or other package managers) that
  * Yarn's own install state does not know about.
  */
-function findDependencyFolder(name: string, expectedName: string, fromCwd: NativePath, projectCwd: NativePath): {folder: NativePath, manifest: Manifest} | null {
+function findDependencyFolder(name: string, expectedNames: Set<string>, fromCwd: NativePath, projectCwd: NativePath): {folder: NativePath, manifest: Manifest} | null {
   for (let dir = fromCwd; ; dir = path.dirname(dir)) {
     const candidate = path.join(dir, `node_modules`, name);
     const manifest = fs.existsSync(path.join(candidate, Filename.manifest)) ? loadManifest(path.join(candidate, Filename.manifest)) : null;
-    if (manifest !== null && manifest.name !== null && structUtils.stringifyIdent(manifest.name) === expectedName)
+    if (manifest !== null && manifest.name !== null && expectedNames.has(structUtils.stringifyIdent(manifest.name)))
       return {folder: candidate, manifest};
     if (dir === projectCwd || path.dirname(dir) === dir)
       return null;
   }
 }
 
-/**
- * The package a dependency installs: itself, or the target of an `npm:<name>@<range>` alias. A `root:` range is
- * looked up as AFM's root-protocol plugin does: in the AFM repository, the product folder's package.json
- * (resolutions, dependencies, devDependencies), then the root's; in another project, its root's.
- */
-function expectedPackageName(name: string, range: string, workspace: FastWorkspace, projectCwd: NativePath) {
-  let effective = range;
+const aliasTarget = (range: unknown) => typeof range === `string` ? range.match(/^npm:((?:@[^/@]+\/)?[^@/]+)@/)?.[1] ?? null : null;
 
+/**
+ * The packages a dependency may install: itself, or the target of an `npm:<name>@<range>` alias in its range, in
+ * the range AFM's root-protocol plugin gives a `root:` range (the product folder's resolutions, dependencies,
+ * devDependencies, then the AFM root's), or in a root resolution for its name (which applies to every range).
+ */
+function expectedPackageNames(name: string, range: string, workspace: FastWorkspace, projectCwd: NativePath) {
+  const names = new Set([name]);
+  const add = (candidate: unknown) => {
+    const target = aliasTarget(candidate);
+    if (target !== null) {
+      names.add(target);
+    }
+  };
+
+  const pick = (raw: any) => raw?.resolutions?.[name] ?? raw?.dependencies?.[name] ?? raw?.devDependencies?.[name];
+  const rootRaw = readJson(path.join(projectCwd, Filename.manifest));
+
+  add(range);
+  add(rootRaw?.resolutions?.[name]);
   if (range.startsWith(`root:`)) {
-    const pick = (raw: any) => raw?.resolutions?.[name] ?? raw?.dependencies?.[name] ?? raw?.devDependencies?.[name];
-    const rootRaw = readJson(path.join(projectCwd, Filename.manifest));
     const product = rootRaw?.name === `atlassian-frontend-monorepo`
       ? readJson(path.join(projectCwd, workspace.relativeCwd.split(`/`)[0], Filename.manifest))
       : null;
-
-    const found = pick(product) ?? pick(rootRaw);
-    if (typeof found === `string`) {
-      effective = found;
-    }
+    add(pick(product) ?? pick(rootRaw));
   }
 
-  return effective.match(/^npm:((?:@[^/@]+\/)?[^@/]+)@/)?.[1] ?? name;
+  return names;
 }
 
 /**
@@ -243,7 +250,7 @@ export function resolveWorkspaceBinaries(workspace: FastWorkspace, projectCwd: N
     const dependencies = new Map([...own.dependencies, ...own.devDependencies]);
     for (const descriptor of miscUtils.sortMap(dependencies.values(), descriptor => `${structUtils.stringifyIdent(descriptor)}@`)) {
       const name = structUtils.stringifyIdent(descriptor);
-      const found = findDependencyFolder(name, expectedPackageName(name, descriptor.range, workspace, projectCwd), workspace.cwd, projectCwd);
+      const found = findDependencyFolder(name, expectedPackageNames(name, descriptor.range, workspace, projectCwd), workspace.cwd, projectCwd);
       if (found === null || found.manifest.bin.size === 0)
         continue;
 

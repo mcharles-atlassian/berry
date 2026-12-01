@@ -175,6 +175,16 @@ describe(`afmScripts`, () => {
       expect(afmScripts.decideRun({projectCwd: dir, startingCwd: from, name: `ro`})).toMatchObject({path: `fast`, binaryPath: path.join(other, `bin/ro.js`)});
     });
 
+    it(`accepts the package a root resolution installs for a dependency`, async () => {
+      const afmRoot = {rel: `.`, manifest: {...root.manifest, name: `atlassian-frontend-monorepo`, resolutions: {tool: `5.0.0`}, devDependencies: {tool: `5.0.0`}}};
+      const product = {rel: `product`, manifest: {name: `@product/p`, devDependencies: {tool: `npm:tool-six@^6.0.0`}}};
+      const leaf = {rel: `product/packages/leaf`, manifest: {name: `leaf`, devDependencies: {tool: `root:*`}}};
+      const dir = await makeProject([afmRoot, product, leaf]);
+      const location = addPackage(dir, `.`, `tool`, {tool: `bin/tool.js`}, [`bin/tool.js`]);
+
+      expect(afmScripts.decideRun({projectCwd: dir, startingCwd: path.join(dir, `product/packages/leaf`), name: `tool`})).toMatchObject({path: `fast`, binaryPath: path.join(location, `bin/tool.js`)});
+    });
+
     it(`leaves a project without the linker's state to the normal path (Yarn asks for an install)`, async () => {
       const dir = await makeProject([root, app], {installed: false});
       expect(afmScripts.decideRun({projectCwd: dir, startingCwd: path.join(dir, `packages/app`), name: `build`})).toEqual({path: `normal`, reason: `not-installed`});
