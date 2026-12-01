@@ -268,13 +268,4 @@ describe(`afmScripts`, () => {
       expect(afmScripts.decideWorkspace({projectCwd: dir, startingCwd: path.join(dir, `elsewhere`), name: `@scope/app`})).toEqual({path: `normal`, reason: `cwd-not-a-locked-workspace`});
     });
   });
-
-  describe(`firstCommandWord`, () => {
-    it(`returns the first plain command word, after variable assignments`, () => {
-      expect(afmScripts.firstCommandWord(`tsc -p .`)).toBe(`tsc`);
-      expect(afmScripts.firstCommandWord(`NODE_ENV=production webpack && echo done`)).toBe(`webpack`);
-      expect(afmScripts.firstCommandWord(`"$BIN" --x`)).toBeNull();
-      expect(afmScripts.firstCommandWord(`(cd a && b)`)).toBeNull();
-    });
-  });
 });

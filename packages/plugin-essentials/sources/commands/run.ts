@@ -1,8 +1,8 @@
-import {BaseCommand, pluginCommands}        from '@yarnpkg/cli';
-import {Configuration, Project, Workspace}  from '@yarnpkg/core';
+import {BaseCommand, pluginCommands}          from '@yarnpkg/cli';
+import {Configuration, Project, Workspace}    from '@yarnpkg/core';
 import {afmScripts, scriptUtils, structUtils} from '@yarnpkg/core';
-import {npath}                             from '@yarnpkg/fslib';
-import {Command, Option, Usage, UsageError} from 'clipanion';
+import {npath}                                from '@yarnpkg/fslib';
+import {Command, Option, Usage, UsageError}   from 'clipanion';
 
 // eslint-disable-next-line arca/no-default-export
 export default class RunCommand extends BaseCommand {
@@ -72,53 +72,31 @@ export default class RunCommand extends BaseCommand {
 
     // AFM's fast path: find the workspace and its binaries without loading the project, then run the script as
     // below (same environment, hooks and shell). Anything it cannot place takes the normal path.
-    if (configuration.projectCwd !== null && (afmScripts.afmScriptsEnabled() || afmScripts.afmScriptsExplain() || process.env[afmScripts.AFM_SCRIPTS_LOG_ENV])) {
+    if (configuration.projectCwd !== null && afmScripts.afmScriptsEnabled()) {
       const projectCwd = npath.fromPortablePath(configuration.projectCwd);
-      const initCwd = npath.fromPortablePath(this.context.cwd);
 
-      const plan: afmScripts.FastPlan = !afmScripts.afmScriptsEnabled()
-        ? {path: `normal`, reason: `disabled`}
-        : this.topLevel || this.binariesOnly || this.inspect || this.inspectBrk || this.require
-          ? {path: `normal`, reason: `flags`}
-          // the binaries come from node_modules/.bin, which only the node-modules linker writes
-          : configuration.get(`nodeLinker`) !== `node-modules`
-            ? {path: `normal`, reason: `linker`}
-            : afmScripts.decideRun({projectCwd, startingCwd: initCwd, name: this.scriptName});
-
-      const record = afmScripts.describeFastPlan(plan, {name: this.scriptName, initCwd, args: this.args});
-
-      if (afmScripts.afmScriptsExplain()) {
-        let normal: object | null = null;
-        if (plan.path === `normal` && record.reason !== `flags` && record.reason !== `linker`) {
-          const {project} = await Project.find(configuration, this.context.cwd);
-          await project.restoreInstallState();
-          const normalPlan = await afmScripts.planNormalRun(project, {startingCwd: initCwd, name: this.scriptName, args: this.args});
-          delete normalPlan.binaries;
-          normal = normalPlan;
-        }
-
-        this.context.stderr.write(`${JSON.stringify({...record, normal})}\n`);
-        return 0;
-      }
-
-      afmScripts.logDecision(record);
+      const plan: afmScripts.FastPlan = this.topLevel || this.binariesOnly || this.inspect || this.inspectBrk || this.require
+        ? {path: `normal`, reason: `flags`}
+        // the binaries come from node_modules/.bin, which only the node-modules linker writes
+        : configuration.get(`nodeLinker`) !== `node-modules`
+          ? {path: `normal`, reason: `linker`}
+          : afmScripts.decideRun({projectCwd, startingCwd: npath.fromPortablePath(this.context.cwd), name: this.scriptName});
 
       if (plan.path === `fast`) {
         try {
           return await afmScripts.executeFastPlan(plan, {
             configuration,
             projectCwd,
-            cwd: initCwd,
+            cwd: npath.fromPortablePath(this.context.cwd),
             args: this.args,
             stdin: this.context.stdin,
             stdout: this.context.stdout,
             stderr: this.context.stderr,
           });
         } catch (error) {
-          if (!(error instanceof afmScripts.FastPathNotStarted))
+          if (!(error instanceof afmScripts.FastPathNotStarted)) {
             throw error;
-
-          afmScripts.logDecision({...record, path: `normal`, reason: error.reason});
+          }
         }
       }
     }

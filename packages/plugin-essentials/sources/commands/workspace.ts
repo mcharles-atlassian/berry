@@ -41,8 +41,6 @@ export default class WorkspaceCommand extends BaseCommand {
         name: this.workspaceName,
       });
 
-      afmScripts.logDecision({command: `workspace`, name: this.workspaceName, initCwd: npath.fromPortablePath(this.context.cwd), args: [this.commandName, ...this.args], ...decision});
-
       if (decision.path === `fast`) {
         return this.cli.run([this.commandName, ...this.args], {cwd: npath.toPortablePath(decision.cwd)});
       }

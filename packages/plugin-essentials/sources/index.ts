@@ -3,7 +3,6 @@ import {Workspace}                                              from '@yarnpkg/c
 import {isCI}                                                   from 'ci-info';
 
 import AddCommand                                               from './commands/add';
-import AfmScriptsExplainCommand                                 from './commands/afmScriptsExplain';
 import BinCommand                                               from './commands/bin';
 import CacheCleanCommand                                        from './commands/cache/clean';
 import ConfigGetCommand                                         from './commands/config/get';
@@ -171,7 +170,6 @@ const plugin: Plugin = {
     },
   },
   commands: [
-    AfmScriptsExplainCommand,
     CacheCleanCommand,
     ConfigGetCommand,
     ConfigSetCommand,

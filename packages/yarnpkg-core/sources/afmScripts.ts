@@ -18,15 +18,11 @@
 // Anything the fast path cannot place takes the normal path. The hooks get a minimal project: if a hook reads
 // anything it does not hold before the script starts, the command takes the normal path too.
 //
-// Switches (environment, not `YARN_*`, which Yarn reads as settings and rejects when unknown):
+// Switch (environment, not `YARN_*`, which Yarn reads as settings and rejects when unknown):
 //   AFM_YARN_SCRIPTS=1 (or 0)       turn the fast path on (off); the default is AFM_SCRIPTS_DEFAULT
-//   AFM_YARN_SCRIPTS_EXPLAIN=1      print the decision as one JSON line on stderr and exit 0 without running
-//   AFM_YARN_SCRIPTS_LOG=<file>     append the decision as one JSON line to <file>, then run
 
 import {Filename, NativePath, PortablePath, npath, ppath, xfs} from '@yarnpkg/fslib';
-import {parseShell}                                           from '@yarnpkg/parsers';
-import type {ShellLine}                                       from '@yarnpkg/parsers';
-import {execute, globUtils}                                   from '@yarnpkg/shell';
+import {execute}                                              from '@yarnpkg/shell';
 import fs                                                     from 'fs';
 import path                                                   from 'path';
 import {Readable, Writable}                                   from 'stream';
@@ -41,8 +37,6 @@ import * as structUtils                                       from './structUtil
 import type {Locator}                                         from './types';
 
 export const AFM_SCRIPTS_ENV = `AFM_YARN_SCRIPTS`;
-export const AFM_SCRIPTS_EXPLAIN_ENV = `AFM_YARN_SCRIPTS_EXPLAIN`;
-export const AFM_SCRIPTS_LOG_ENV = `AFM_YARN_SCRIPTS_LOG`;
 
 /** Whether the fast path is on when AFM_YARN_SCRIPTS is not set (a test bundle flips this) */
 export const AFM_SCRIPTS_DEFAULT = false;
@@ -54,10 +48,6 @@ export function afmScriptsEnabled(env: NodeJS.ProcessEnv = process.env) {
   if (value === `0`)
     return false;
   return AFM_SCRIPTS_DEFAULT;
-}
-
-export function afmScriptsExplain(env: NodeJS.ProcessEnv = process.env) {
-  return env[AFM_SCRIPTS_EXPLAIN_ENV] === `1`;
 }
 
 // --- Workspaces from yarn.lock ---------------------------------------------------------------------------
@@ -510,171 +500,4 @@ export async function executeFastPlan(plan: FastPlan & {path: `fast`}, {configur
       throw new FastPathNotStarted(`hook-needs-${error.property}`);
     throw error;
   }
-}
-
-// --- Explain and log --------------------------------------------------------------------------------------
-
-export type FastDecisionRecord = {
-  name: string;
-  initCwd: NativePath;
-  args: Array<string>;
-  path: `fast` | `normal`;
-  reason: string;
-  kind?: `script` | `colon` | `bin`;
-  script?: string;
-  cwd?: NativePath;
-  bin?: NativePath;
-};
-
-export function describeFastPlan(plan: FastPlan, {name, initCwd, args}: {name: string, initCwd: NativePath, args: Array<string>}): FastDecisionRecord {
-  if (plan.path === `normal`)
-    return {name, initCwd, args, path: `normal`, reason: plan.reason};
-
-  if (plan.kind === `bin`)
-    return {name, initCwd, args, path: `fast`, reason: plan.kind, kind: plan.kind, script: plan.binName, cwd: initCwd, bin: plan.binaryPath};
-
-  return {name, initCwd, args, path: `fast`, reason: plan.kind, kind: plan.kind, script: plan.script, cwd: plan.workspace.cwd};
-}
-
-export function logDecision(record: object, env: NodeJS.ProcessEnv = process.env) {
-  const file = env[AFM_SCRIPTS_LOG_ENV];
-  if (!file)
-    return;
-
-  try {
-    fs.appendFileSync(file, `${JSON.stringify({time: new Date().toISOString(), pid: process.pid, ...record})}\n`);
-  } catch {}
-}
-
-export type NormalPlanRecord = {
-  kind: `script` | `bin` | `colon` | `missing` | `error`;
-  cwd: NativePath | null;
-  script: string | null;
-  args: Array<string>;
-  bin: NativePath | null;
-  colonTarget: NativePath | null;
-  error: string | null;
-  /** the binaries the script sees, as name -> path, for comparisons (not printed by EXPLAIN) */
-  binaries?: Map<string, NativePath>;
-};
-
-/**
- * What RunCommand's normal path would run for `name` (no -T / -B / --inspect / --require), without running it.
- * Mirrors run.ts: the package's script, then its accessible binaries, then a colon script defined once.
- */
-export async function planNormalRun(project: Project, {startingCwd, name, args, binariesCache}: {startingCwd: NativePath, name: string, args: Array<string>, binariesCache?: Map<string, scriptUtils.PackageAccessibleBinaries>}): Promise<NormalPlanRecord> {
-  const accessibleBinaries = async (locator: Locator) => {
-    let binaries = binariesCache?.get(locator.locatorHash);
-    if (!binaries) {
-      binaries = await scriptUtils.getPackageAccessibleBinaries(locator, {project});
-      binariesCache?.set(locator.locatorHash, binaries);
-    }
-    return binaries;
-  };
-
-  const blank = {args, bin: null, colonTarget: null, error: null, cwd: null, script: null};
-
-  const projectCwd = npath.fromPortablePath(project.cwd);
-  const packageCwd = findPackageCwd(startingCwd, projectCwd);
-
-  const workspace = project.tryWorkspaceByCwd(npath.toPortablePath(packageCwd));
-  let locator: Locator;
-  if (workspace) {
-    locator = workspace.anchoredLocator;
-  } else {
-    const found = await project.findLocatorForLocation(`${npath.toPortablePath(packageCwd)}/` as PortablePath, {strict: true});
-    if (!found)
-      return {...blank, kind: `error`, error: `no-workspace-or-package-at-${packageCwd}`};
-    locator = found;
-  }
-
-  const realCwdOf = async (cwd: PortablePath) => npath.fromPortablePath(ppath.dirname(await xfs.realpathPromise(ppath.join(cwd, Filename.manifest))));
-
-  if (await scriptUtils.hasPackageScript(locator, name, {project})) {
-    if (!workspace)
-      return {...blank, kind: `error`, error: `script-of-a-dependency`};
-    const binaries = await accessibleBinaries(locator);
-    return {...blank, kind: `script`, cwd: await realCwdOf(workspace.cwd), script: workspace.manifest.scripts.get(name)!, binaries: new Map([...binaries].map(([k, v]) => [k, v[1]] as const))};
-  }
-
-  const binaries = await accessibleBinaries(locator);
-  const binary = binaries.get(name);
-  if (binary)
-    return {...blank, kind: `bin`, cwd: startingCwd, script: name, bin: binary[1], binaries: new Map([...binaries].map(([k, v]) => [k, v[1]] as const))};
-
-  if (workspace && name.includes(`:`)) {
-    const candidates = project.workspaces.filter(ws => ws.manifest.scripts.has(name));
-    if (candidates.length === 1) {
-      const target = candidates[0];
-      const targetBinaries = await accessibleBinaries(target.anchoredLocator);
-      return {...blank, kind: `colon`, cwd: await realCwdOf(target.cwd), colonTarget: npath.fromPortablePath(target.cwd), script: target.manifest.scripts.get(name)!, binaries: new Map([...targetBinaries].map(([k, v]) => [k, v[1]] as const))};
-    }
-  }
-
-  return {...blank, kind: `missing`};
-}
-
-// --- Helpers for comparisons ------------------------------------------------------------------------------
-
-const SHELL_BUILTINS = new Set([`cd`, `pwd`, `:`, `true`, `false`, `exit`, `echo`, `sleep`, `unset`]);
-const PATH_WRAPPERS = new Set([`node`, `run`, `yarn`, `yarnpkg`, `node-gyp`]);
-
-/** The first command word of a script, when it is plain text */
-export function firstCommandWord(script: string): string | null {
-  let ast: ShellLine;
-  try {
-    ast = parseShell(script, {isGlobPattern: globUtils.isGlobPattern});
-  } catch {
-    return null;
-  }
-
-  const chain = ast[0]?.command.chain;
-  if (!chain || chain.type !== `command`)
-    return null;
-
-  for (const arg of chain.args) {
-    if (arg.type !== `argument`)
-      continue;
-    if (!arg.segments.every(segment => segment.type === `text`))
-      return null;
-    return arg.segments.map(segment => (segment as {text: string}).text).join(``);
-  }
-
-  return null;
-}
-
-/** Where a command word resolves for a script that sees `binaries` in its bin folder, then the inherited PATH */
-export function resolveCommandWord(word: string, {cwd, binaries, inheritedPath = process.env.PATH ?? ``}: {cwd: NativePath, binaries: Map<string, NativePath>, inheritedPath?: string}): string | null {
-  const real = (p: string) => {
-    try {
-      return fs.realpathSync(p);
-    } catch {
-      return null;
-    }
-  };
-
-  if (word.includes(`/`))
-    return real(path.resolve(cwd, word));
-  if (SHELL_BUILTINS.has(word))
-    return `builtin:${word}`;
-
-  const binary = binaries.get(word);
-  if (binary)
-    return real(binary);
-  if (PATH_WRAPPERS.has(word))
-    return `wrapper:${word}`;
-
-  for (const dir of inheritedPath.split(path.delimiter)) {
-    if (dir === ``)
-      continue;
-    const candidate = path.join(dir, word);
-    try {
-      fs.accessSync(candidate, fs.constants.X_OK);
-      if (fs.statSync(candidate).isFile()) {
-        return real(candidate);
-      }
-    } catch {}
-  }
-
-  return null;
 }
