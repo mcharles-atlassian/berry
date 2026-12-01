@@ -36,6 +36,7 @@ export default class WorkspaceCommand extends BaseCommand {
     // AFM: the folder comes from yarn.lock, without loading the project (see afmScripts)
     if (configuration.projectCwd !== null && configuration.get(`enableAfmScriptsFastPath`)) {
       const found = afmScripts.findWorkspace({projectCwd: npath.fromPortablePath(configuration.projectCwd), name: this.workspaceName});
+      afmScripts.afmScriptsMarker({command: `workspace`, name: this.workspaceName, cwd: found.cwd});
       if (found.cwd === null)
         throw new UsageError(`Workspace '${this.workspaceName}' not found. Did you mean any of the following:\n  - ${found.names.join(`\n  - `)}?`);
 

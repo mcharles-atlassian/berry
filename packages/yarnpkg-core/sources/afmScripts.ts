@@ -489,3 +489,10 @@ export async function executeFastPlan(plan: Exclude<FastPlan, {kind: `missing`}>
     return await executor();
   });
 }
+
+// TEST-ONLY (CI trial): one line per top-level decision on stderr; nested calls (npm_lifecycle_event set) stay silent
+export function afmScriptsMarker(record: object) {
+  if (process.env.CI && !process.env.npm_lifecycle_event) {
+    process.stderr.write(`[afm-yarn-scripts] ${JSON.stringify(record)}\n`);
+  }
+}

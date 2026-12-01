@@ -79,6 +79,8 @@ export default class RunCommand extends BaseCommand {
       const cwd = npath.fromPortablePath(this.context.cwd);
       const plan = afmScripts.planRun({projectCwd, startingCwd: cwd, name: this.scriptName, topLevel: this.topLevel, binariesOnly: this.binariesOnly});
 
+      afmScripts.afmScriptsMarker({command: `run`, name: this.scriptName, kind: plan.kind, cwd, pkg: plan.pkg.cwd});
+
       if (plan.kind === `missing`) {
         // as Yarn: -T names the package the command ran from
         const from = this.topLevel ? afmScripts.loadPackage(afmScripts.findPackageCwd(cwd, projectCwd), projectCwd) : null;

@@ -173,7 +173,7 @@ const plugin: Plugin = {
     enableAfmScriptsFastPath: {
       description: `If true, \`yarn run\` and \`yarn workspace\` run what Yarn runs without loading the project (AFM; node-modules linker only)`,
       type: SettingsType.BOOLEAN,
-      default: false,
+      default: true,
     },
   },
   commands: [
