@@ -45,7 +45,7 @@ export const AFM_SCRIPTS_EXPLAIN_ENV = `AFM_YARN_SCRIPTS_EXPLAIN`;
 export const AFM_SCRIPTS_LOG_ENV = `AFM_YARN_SCRIPTS_LOG`;
 
 /** Whether the fast path is on when AFM_YARN_SCRIPTS is not set (a test bundle flips this) */
-export const AFM_SCRIPTS_DEFAULT = false;
+export const AFM_SCRIPTS_DEFAULT = true;
 
 export function afmScriptsEnabled(env: NodeJS.ProcessEnv = process.env) {
   const value = env[AFM_SCRIPTS_ENV];
