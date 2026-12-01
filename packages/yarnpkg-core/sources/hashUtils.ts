@@ -1,8 +1,14 @@
 import {PortablePath, xfs, npath, FakeFS, ppath} from '@yarnpkg/fslib';
-import {createHash, BinaryLike, webcrypto}       from 'crypto';
+import crypto, {createHash, BinaryLike, webcrypto} from 'crypto';
 import fastGlob                                  from 'fast-glob';
 
+// One-shot hashing (Node 20.12+) skips the Hash object, which costs more than hashing the short strings most calls get
+const oneShotHash: ((algorithm: string, data: string, encoding: `hex`) => string) | undefined = (crypto as any).hash;
+
 export function makeHash<T extends string = string>(...args: Array<BinaryLike | null>): T {
+  if (typeof oneShotHash === `function` && args.every(arg => typeof arg === `string` || !arg))
+    return oneShotHash(`sha512`, args.filter(arg => arg).join(``), `hex`) as T;
+
   const hash = createHash(`sha512`);
 
   let acc = ``;

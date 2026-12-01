@@ -2,7 +2,7 @@ import {npath}                                                          from '@y
 import {PortablePath, ppath, xfs, normalizeLineEndings, Filename}       from '@yarnpkg/fslib';
 import {parseSyml, stringifySyml}                                       from '@yarnpkg/parsers';
 import {UsageError}                                                     from 'clipanion';
-import {createHash}                                                     from 'crypto';
+import {createHash, webcrypto}                                          from 'crypto';
 import {structuredPatch}                                                from 'diff';
 import {pick}                                                           from 'es-toolkit/compat';
 import pLimit                                                           from 'p-limit';
@@ -87,12 +87,25 @@ const zlibZstd = zlib as unknown as {
   zstdDecompress: typeof zlib.gunzip;
   constants: {ZSTD_c_compressionLevel: number};
 };
+// The install state of a large project is hundreds of MB once decompressed: with zlib's default 16 KiB chunks, the
+// threadpool round trips (one per chunk) cost more than the compression itself. The chunk size doesn't change the bytes
+const ZSTD_CHUNK_SIZE = 32 * 1024 * 1024;
 const compress = (data: Buffer): Promise<Buffer> =>
   promisify(zlibZstd.zstdCompress)(data, {
     params: {[zlibZstd.constants.ZSTD_c_compressionLevel]: 1},
+    ...(virtFast ? {chunkSize: ZSTD_CHUNK_SIZE} : {}),
   } as any) as Promise<Buffer>;
 const decompress = (data: Buffer): Promise<Buffer> =>
-  promisify(zlibZstd.zstdDecompress)(data) as Promise<Buffer>;
+  promisify(zlibZstd.zstdDecompress)(data, virtFast ? {chunkSize: ZSTD_CHUNK_SIZE} as any : undefined) as Promise<Buffer>;
+
+// The install state's checksum (the same sha512 hex as hashUtils.makeHash gives for one buffer), computed by WebCrypto
+// on the libuv threadpool, so that hashing hundreds of MB overlaps with the main thread's work
+const digestInstallState = async (data: Buffer): Promise<string> => {
+  if (!virtFast)
+    return hashUtils.makeHash(data);
+
+  return Buffer.from(await webcrypto.subtle.digest(`SHA-512`, data)).toString(`hex`);
+};
 
 export enum InstallMode {
   /**
@@ -199,6 +212,16 @@ const INSTALL_STATE_FIELDS = {
     `storedBuildState`,
     `storedUpToDateKey`,
   ] as const,
+};
+
+// AFM prototype switches (not YARN_*, which Yarn reads as settings): AFM_VIRT_TIMINGS=1 prints the project load's
+// stage timings to stderr; AFM_VIRT_FAST=0 turns this branch's load-path speedups off, for before/after runs of one bundle
+const virtTimings = process.env.AFM_VIRT_TIMINGS === `1`;
+export const virtFast = process.env.AFM_VIRT_FAST !== `0`;
+const virtTime = (label: string, start: number) => {
+  if (virtTimings) {
+    process.stderr.write(`virt-timing ${label} ${Math.round(performance.now() - start)} ms\n`);
+  }
 };
 
 type RestoreInstallStateOpts = {
@@ -343,6 +366,11 @@ export class Project {
   public lockFileChecksum: string | null = null;
   public installStateChecksum: string | null = null;
 
+  /** The checksum of the install state as restored or last persisted, while it's still being computed */
+  private installStateChecksumPromise: Promise<string> | null = null;
+  /** The size of that state, which tells most changes apart without waiting for the checksum */
+  private installStateSize: number | null = null;
+
   static async find(configuration: Configuration, startingCwd: PortablePath): Promise<{project: Project, workspace: Workspace | null, locator: Locator}> {
     if (!configuration.projectCwd)
       throw new UsageError(`No project found in ${startingCwd}`);
@@ -367,8 +395,12 @@ export class Project {
 
     Configuration.telemetry?.reportProject(project.cwd);
 
+    let t0 = performance.now();
     await project.setupResolutions();
+    virtTime(`find.setupResolutions`, t0);
+    t0 = performance.now();
     await project.setupWorkspaces();
+    virtTime(`find.setupWorkspaces`, t0);
 
     Configuration.telemetry?.reportWorkspaceCount(project.workspaces.length);
     Configuration.telemetry?.reportDependencyCount(project.workspaces.reduce((sum, workspace) => sum + workspace.manifest.dependencies.size + workspace.manifest.devDependencies.size, 0));
@@ -846,7 +878,8 @@ export class Project {
     return pkg;
   }
 
-  async resolveEverything(opts: Pick<InstallOptions, `report` | `resolver` | `checkResolutions` | `mode`> & ({report: Report, lockfileOnly: true} | {lockfileOnly?: boolean, cache: Cache})) {
+  async resolveEverything(opts: Pick<InstallOptions, `report` | `resolver` | `checkResolutions` | `mode`> & {peerWarnings?: boolean} & ({report: Report, lockfileOnly: true} | {lockfileOnly?: boolean, cache: Cache})) {
+    const tResolve = performance.now();
     if (!this.workspacesByCwd || !this.workspacesByIdent)
       throw new Error(`Workspaces must have been setup before calling this function`);
 
@@ -1048,6 +1081,9 @@ export class Project {
       }
     });
 
+    virtTime(`resolve.resolution`, tResolve);
+    const tVirtual = performance.now();
+
     // What remains is a removed package
     const removedPackages: Array<Locator> = miscUtils.mapAndFilter(initialPackages.values(), pkg => {
       if (this.tryWorkspaceByLocator(pkg))
@@ -1112,7 +1148,10 @@ export class Project {
       allDescriptors,
       allResolutions,
       allPackages,
+
+      computePeerWarnings: opts.peerWarnings !== false || !virtFast,
     });
+    virtTime(`resolve.virtual`, tVirtual);
 
     for (const locatorHash of resolutionDependencies)
       optionalBuilds.delete(locatorHash);
@@ -2318,18 +2357,70 @@ export class Project {
     for (const category of Object.values(INSTALL_STATE_FIELDS))
       fields.push(...category);
 
+    let t0 = performance.now();
     const installState = pick(this, fields) as InstallState;
     const serializedState = v8.serialize(installState);
-    const newInstallStateChecksum = hashUtils.makeHash(serializedState);
-    if (this.installStateChecksum === newInstallStateChecksum)
+    virtTime(`persist.serialize`, t0);
+
+    if (!virtFast) {
+      t0 = performance.now();
+      const newInstallStateChecksum = hashUtils.makeHash(serializedState);
+      virtTime(`persist.hash`, t0);
+      if (this.installStateChecksum === newInstallStateChecksum)
+        return;
+
+      const installStatePath = this.configuration.get(`installStatePath`);
+
+      t0 = performance.now();
+      await xfs.mkdirPromise(ppath.dirname(installStatePath), {recursive: true});
+      await xfs.writeFilePromise(installStatePath, await compress(serializedState) as Buffer);
+      virtTime(`persist.compressWrite`, t0);
+
+      this.installStateChecksum = newInstallStateChecksum;
       return;
+    }
+
+    // Same decision as comparing checksums: a state of another size has changed, one of the same size is compared by
+    // checksum (both computed off the main thread, alongside the compression)
+    t0 = performance.now();
+    const previousSize = this.installStateSize;
+    const previousChecksum = this.installStateChecksumPromise ?? Promise.resolve(this.installStateChecksum);
+    this.setInstallStateChecksum(serializedState);
+
+    const compressed = compress(serializedState);
+    compressed.catch(() => {});
+
+    if (previousSize === serializedState.length && await previousChecksum === await this.installStateChecksumPromise) {
+      virtTime(`persist.unchanged`, t0);
+      return;
+    }
 
     const installStatePath = this.configuration.get(`installStatePath`);
 
-    await xfs.mkdirPromise(ppath.dirname(installStatePath), {recursive: true});
-    await xfs.writeFilePromise(installStatePath, await compress(serializedState) as Buffer);
+    try {
+      await xfs.mkdirPromise(ppath.dirname(installStatePath), {recursive: true});
+      await xfs.writeFilePromise(installStatePath, await compressed);
+    } catch (error) {
+      // What's on disk is unknown: the next persist writes it again
+      this.setInstallStateChecksum(null);
+      throw error;
+    }
+    virtTime(`persist.compressWrite`, t0);
+  }
 
-    this.installStateChecksum = newInstallStateChecksum;
+  /** Starts computing the checksum of the given install state (null: none, the next persist writes the state) */
+  private setInstallStateChecksum(state: Buffer | null) {
+    this.installStateChecksum = null;
+    this.installStateSize = state !== null ? state.length : null;
+    this.installStateChecksumPromise = state !== null ? digestInstallState(state) : null;
+
+    const promise = this.installStateChecksumPromise;
+    promise?.then(checksum => {
+      if (this.installStateChecksumPromise === promise) {
+        this.installStateChecksum = checksum;
+        this.installStateChecksumPromise = null;
+      }
+    }, () => {});
   }
 
   async restoreInstallState({restoreLinkersCustomData = true, restoreResolutions = true, restoreBuildState = true}: RestoreInstallStateOpts = {}) {
@@ -2337,9 +2428,21 @@ export class Project {
 
     let installState: InstallState;
     try {
+      let t0 = performance.now();
       const installStateBuffer = await decompress(await xfs.readFilePromise(installStatePath)) as Buffer;
+      virtTime(`restore.readDecompress`, t0);
+      t0 = performance.now();
       installState = v8.deserialize(installStateBuffer);
-      this.installStateChecksum = hashUtils.makeHash(installStateBuffer);
+      virtTime(`restore.deserialize`, t0);
+      t0 = performance.now();
+      // The checksum only tells the next persist whether the state changed. When the resolutions are restored from a
+      // different lockfile, the light resolution below always changes the state (its lockFileChecksum, at least), so the
+      // file is written again whatever the checksum, and hashing the whole state is wasted
+      const willResolveAgain = virtFast && restoreResolutions && installState.lockFileChecksum !== this.lockFileChecksum;
+      this.setInstallStateChecksum(willResolveAgain ? null : installStateBuffer);
+      if (!virtFast)
+        this.installStateChecksum = await this.installStateChecksumPromise;
+      virtTime(`restore.hash`, t0);
     } catch {
       // If for whatever reason the install state can't be restored
       // carry on as if it doesn't exist.
@@ -2361,16 +2464,21 @@ export class Project {
       if (installState.lockFileChecksum === this.lockFileChecksum) {
         Object.assign(this, pick(installState, INSTALL_STATE_FIELDS.restoreResolutions));
       } else {
-        await this.applyLightResolution();
+        // Peer warnings aren't part of the install state, and whoever reads them (`yarn explain peer-requirements`)
+        // runs its own light resolution
+        await this.applyLightResolution({peerWarnings: false});
       }
     }
   }
 
-  async applyLightResolution() {
+  async applyLightResolution({peerWarnings = true}: {peerWarnings?: boolean} = {}) {
+    const t0 = performance.now();
     await this.resolveEverything({
       lockfileOnly: true,
       report: new ThrowReport(),
+      peerWarnings,
     });
+    virtTime(`light.resolveEverything`, t0);
 
     await this.persistInstallStateFile();
   }
@@ -2453,8 +2561,11 @@ function applyVirtualResolutionMutations({
   peerWarnings = [],
   peerRequirementNodes = new Map(),
   volatileDescriptors = new Set(),
+  computePeerWarnings = true,
 }: {
   project: Project;
+  /** false when nothing reads the peer warnings (they're not part of the install state) */
+  computePeerWarnings?: boolean;
 
   allDescriptors: Map<DescriptorHash, Descriptor>;
   allResolutions: Map<DescriptorHash, LocatorHash>;
@@ -2471,6 +2582,10 @@ function applyVirtualResolutionMutations({
   const resolutionStack: Array<Locator> = [];
 
   const allIdents = new Map<IdentHash, Ident>();
+
+  /** The package each virtual package was made from (what devirtualizeLocator gives, without parsing the reference) */
+  const virtualOrigins = new Map<LocatorHash, LocatorHash>();
+  const virtCounters = {virtualized: 0, dedupeChecks: 0};
 
   /** Maps dependency hashes to the first virtual locator encountered with that hash, for deduplication */
   const allVirtualInstances = new Map<string, Locator>();
@@ -2613,6 +2728,8 @@ function applyVirtualResolutionMutations({
 
         miscUtils.getSetWithDefault(allVirtualResolutions, virtualizedPackage.locatorHash).add(virtualizedDescriptor.descriptorHash);
         dedupeCandidates.add(virtualizedPackage.locatorHash);
+        virtualOrigins.set(virtualizedPackage.locatorHash, pkg.locatorHash);
+        virtCounters.virtualized += 1;
       });
 
       // In the second pass we resolve the peer requests to their provision.
@@ -2773,7 +2890,7 @@ function applyVirtualResolutionMutations({
       // generate a hash from it. By checking if this hash is already
       // registered, we know whether we can trim the new version.
       const dependencyHash = hashUtils.makeHash(
-        structUtils.devirtualizeLocator(virtualPackage).locatorHash,
+        (virtFast ? virtualOrigins.get(locatorHash) : undefined) ?? structUtils.devirtualizeLocator(virtualPackage).locatorHash,
         ...Array.from(virtualPackage.dependencies.values(), descriptor => {
           const resolution = descriptor.range !== `missing:`
             ? allResolutions.get(descriptor.descriptorHash)
@@ -2786,6 +2903,7 @@ function applyVirtualResolutionMutations({
         }),
       );
 
+      virtCounters.dedupeChecks += 1;
       const masterLocator = allVirtualInstances.get(dependencyHash);
       if (typeof masterLocator === `undefined`) {
         allVirtualInstances.set(dependencyHash, virtualPackage);
@@ -2825,12 +2943,42 @@ function applyVirtualResolutionMutations({
     }
   };
 
+  const tTraversal = performance.now();
   for (const workspace of project.workspaces) {
     const locator = workspace.anchoredLocator;
 
     volatileDescriptors.delete(workspace.anchoredDescriptor.descriptorHash);
     resolvePeerDependencies(workspace.anchoredDescriptor, locator, new Map(), {top: locator.locatorHash, optional: false});
   }
+  virtTime(`virtual.traversal`, tTraversal);
+  if (virtTimings)
+    process.stderr.write(`virt-timing counts virtualized=${virtCounters.virtualized} dedupeChecks=${virtCounters.dedupeChecks} packages=${allPackages.size} 0 ms\n`);
+
+  const tWarnings = performance.now();
+  if (computePeerWarnings)
+    computePeerWarningsFor({project, allPackages, allResolutions, peerRequirementNodes, peerRequirements, peerWarnings});
+  virtTime(`virtual.peerWarnings`, tWarnings);
+}
+
+function computePeerWarningsFor({project, allPackages, allResolutions, peerRequirementNodes, peerRequirements, peerWarnings}: {
+  project: Project;
+  allPackages: Map<LocatorHash, Package>;
+  allResolutions: Map<DescriptorHash, LocatorHash>;
+  peerRequirementNodes: Project[`peerRequirementNodes`];
+  peerRequirements: Project[`peerRequirements`];
+  peerWarnings: Project[`peerWarnings`];
+}) {
+  const getPackageFromDescriptor = (descriptor: Descriptor): Package => {
+    const resolution = allResolutions.get(descriptor.descriptorHash);
+    if (typeof resolution === `undefined`)
+      throw new Error(`Assertion failed: The resolution should have been registered`);
+
+    const pkg = allPackages.get(resolution);
+    if (!pkg)
+      throw new Error(`Assertion failed: The package could not be found`);
+
+    return pkg;
+  };
 
   for (const requirement of peerRequirementNodes.values()) {
     // Only generate warnings on root requirements

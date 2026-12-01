@@ -25,6 +25,9 @@ const conditionParser = makeParser(CONDITION_REGEX);
 // the two strings it's computed from (the cache keys are strings these structures already hold), and the cached hashes
 // are shared by all the structures that use them.
 const STRUCT_HASH_CACHE_SIZE = 1_000_000;
+
+// AFM prototype switch, see Project.ts (AFM_VIRT_FAST=0 turns the load-path speedups off)
+const VIRTUAL_HASH_UNCACHED = process.env.AFM_VIRT_FAST !== `0`;
 const structHashCache = new Map<string, Map<string, string>>();
 let structHashCacheSize = 0;
 
@@ -189,7 +192,13 @@ export function virtualizeDescriptor(descriptor: Descriptor, entropy: string): D
   if (entropy.includes(`#`))
     throw new Error(`Invalid entropy`);
 
-  return makeDescriptor(descriptor, `virtual:${entropy}#${descriptor.range}`);
+  const range = `virtual:${entropy}#${descriptor.range}`;
+  if (!VIRTUAL_HASH_UNCACHED)
+    return makeDescriptor(descriptor, range);
+
+  // The same hash as makeDescriptor's, without the struct hash cache: each parent virtualizes its own descriptors, so
+  // the cache would only fill up (and evict the hashes worth keeping)
+  return {identHash: descriptor.identHash, scope: descriptor.scope, name: descriptor.name, descriptorHash: hashUtils.makeHash<DescriptorHash>(descriptor.identHash, range), range};
 }
 
 /**
@@ -202,7 +211,12 @@ export function virtualizePackage(pkg: Package, entropy: string): Package {
   if (entropy.includes(`#`))
     throw new Error(`Invalid entropy`);
 
-  return renamePackage(pkg, makeLocator(pkg, `virtual:${entropy}#${pkg.reference}`));
+  const reference = `virtual:${entropy}#${pkg.reference}`;
+  if (!VIRTUAL_HASH_UNCACHED)
+    return renamePackage(pkg, makeLocator(pkg, reference));
+
+  // Same as virtualizeDescriptor
+  return renamePackage(pkg, {identHash: pkg.identHash, scope: pkg.scope, name: pkg.name, locatorHash: hashUtils.makeHash<LocatorHash>(pkg.identHash, reference), reference});
 }
 
 /**
