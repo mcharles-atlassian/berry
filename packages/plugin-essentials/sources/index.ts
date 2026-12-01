@@ -145,6 +145,7 @@ declare module '@yarnpkg/core' {
     // Defining this property with two different enum instances leads to a compiler error.
     defaultSemverRangePrefix: `^` | `~` | ``;
     preferReuse: boolean;
+    enableAfmScriptsFastPath: boolean;
   }
 }
 
@@ -165,6 +166,12 @@ const plugin: Plugin = {
 
     preferReuse: {
       description: `If true, \`yarn add\` will attempt to reuse the most common dependency range in other workspaces.`,
+      type: SettingsType.BOOLEAN,
+      default: false,
+    },
+
+    enableAfmScriptsFastPath: {
+      description: `If true, \`yarn run\` and \`yarn workspace\` find the workspace and its binaries without loading the project (AFM; node-modules linker only)`,
       type: SettingsType.BOOLEAN,
       default: false,
     },

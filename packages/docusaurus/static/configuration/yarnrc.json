@@ -148,6 +148,13 @@
       "format": "uri-reference",
       "default": "./.yarn/versions"
     },
+    "enableAfmScriptsFastPath": {
+      "_package": "@yarnpkg/plugin-essentials",
+      "title": "Define whether `yarn run` and `yarn workspace` skip loading the project (AFM).",
+      "description": "If true, `yarn run`, `yarn <script>` and `yarn workspace <name> <script>` find the workspace and its binaries from yarn.lock and node_modules instead of loading the project, then run the script as usual. Only applies with the node-modules linker; anything the fast path cannot place takes the normal path.",
+      "type": "boolean",
+      "default": false
+    },
     "enableColors": {
       "_package": "@yarnpkg/core",
       "title": "Define whether colors are allowed on the standard output.",

@@ -53,14 +53,6 @@ const app = {rel: `packages/app`, manifest: {name: `@scope/app`, version: `1.2.3
 const lib = {rel: `packages/lib`, manifest: {name: `lib`, scripts: {}, devDependencies: {tool: `^1.0.0`, [`@scope/app`]: `workspace:^`}}};
 
 describe(`afmScripts`, () => {
-  describe(`afmScriptsEnabled`, () => {
-    it(`follows AFM_YARN_SCRIPTS, else the built-in default`, () => {
-      expect(afmScripts.afmScriptsEnabled({AFM_YARN_SCRIPTS: `1`})).toBe(true);
-      expect(afmScripts.afmScriptsEnabled({AFM_YARN_SCRIPTS: `0`})).toBe(false);
-      expect(afmScripts.afmScriptsEnabled({})).toBe(afmScripts.AFM_SCRIPTS_DEFAULT);
-    });
-  });
-
   describe(`readLockedWorkspaces`, () => {
     it(`reads every workspace resolution, scoped and unscoped, including the root`, async () => {
       const dir = await makeProject([root, app, lib]);

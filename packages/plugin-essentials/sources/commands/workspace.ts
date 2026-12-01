@@ -34,7 +34,7 @@ export default class WorkspaceCommand extends BaseCommand {
     const configuration = await Configuration.find(this.context.cwd, this.context.plugins);
 
     // AFM's fast path: the workspace's folder comes from yarn.lock, without loading the project
-    if (configuration.projectCwd !== null && afmScripts.afmScriptsEnabled()) {
+    if (configuration.projectCwd !== null && configuration.get(`enableAfmScriptsFastPath`)) {
       const decision = afmScripts.decideWorkspace({
         projectCwd: npath.fromPortablePath(configuration.projectCwd),
         startingCwd: npath.fromPortablePath(this.context.cwd),

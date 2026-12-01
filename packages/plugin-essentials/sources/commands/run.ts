@@ -72,7 +72,7 @@ export default class RunCommand extends BaseCommand {
 
     // AFM's fast path: find the workspace and its binaries without loading the project, then run the script as
     // below (same environment, hooks and shell). Anything it cannot place takes the normal path.
-    if (configuration.projectCwd !== null && afmScripts.afmScriptsEnabled()) {
+    if (configuration.projectCwd !== null && configuration.get(`enableAfmScriptsFastPath`)) {
       const projectCwd = npath.fromPortablePath(configuration.projectCwd);
 
       const plan: afmScripts.FastPlan = this.topLevel || this.binariesOnly || this.inspect || this.inspectBrk || this.require

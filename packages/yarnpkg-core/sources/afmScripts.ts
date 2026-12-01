@@ -18,8 +18,8 @@
 // Anything the fast path cannot place takes the normal path. The hooks get a minimal project: if a hook reads
 // anything it does not hold before the script starts, the command takes the normal path too.
 //
-// Switch (environment, not `YARN_*`, which Yarn reads as settings and rejects when unknown):
-//   AFM_YARN_SCRIPTS=1 (or 0)       turn the fast path on (off); the default is AFM_SCRIPTS_DEFAULT
+// Switch: the `enableAfmScriptsFastPath` setting (plugin-essentials), off by default; as with any setting,
+// `YARN_ENABLE_AFM_SCRIPTS_FAST_PATH=0` (or 1) overrides it for one call.
 
 import {Filename, NativePath, PortablePath, npath, ppath, xfs} from '@yarnpkg/fslib';
 import {execute}                                              from '@yarnpkg/shell';
@@ -35,20 +35,6 @@ import * as miscUtils                                         from './miscUtils'
 import * as scriptUtils                                       from './scriptUtils';
 import * as structUtils                                       from './structUtils';
 import type {Locator}                                         from './types';
-
-export const AFM_SCRIPTS_ENV = `AFM_YARN_SCRIPTS`;
-
-/** Whether the fast path is on when AFM_YARN_SCRIPTS is not set (a test bundle flips this) */
-export const AFM_SCRIPTS_DEFAULT = false;
-
-export function afmScriptsEnabled(env: NodeJS.ProcessEnv = process.env) {
-  const value = env[AFM_SCRIPTS_ENV];
-  if (value === `1`)
-    return true;
-  if (value === `0`)
-    return false;
-  return AFM_SCRIPTS_DEFAULT;
-}
 
 // --- Workspaces from yarn.lock ---------------------------------------------------------------------------
 
