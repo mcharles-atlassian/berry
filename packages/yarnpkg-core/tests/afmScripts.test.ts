@@ -167,6 +167,17 @@ describe(`afmScripts`, () => {
       expect(afmScripts.decideRun({projectCwd: dir, startingCwd: path.join(dir, `packages/app`), name: `build`})).toEqual({path: `normal`, reason: `not-installed`});
     });
 
+    it(`resolves a binary name two dependencies expose as Yarn does (sorted by name@, the later one wins)`, async () => {
+      // "tool-legacy@" sorts before "tool@", so tool's binary wins although the manifest lists it first
+      const clash = {rel: `packages/clash`, manifest: {name: `clash`, devDependencies: {tool: `^2.0.0`, [`tool-legacy`]: `npm:tool@1.0.0`}}};
+      const dir = await makeProject([root, clash]);
+      const current = addPackage(dir, `.`, `tool`, {tool: `bin/v2.js`}, [`bin/v2.js`]);
+      addPackage(dir, `.`, `tool`, {tool: `bin/v1.js`}, [`bin/v1.js`], {folder: `tool-legacy`});
+
+      const plan = afmScripts.decideRun({projectCwd: dir, startingCwd: path.join(dir, `packages/clash`), name: `tool`});
+      expect(plan.path === `fast` && plan.kind === `bin` && plan.binaryPath).toBe(path.join(current, `bin/v2.js`));
+    });
+
     it(`runs the workspace's own bin entries`, async () => {
       const own = {rel: `packages/own`, manifest: {name: `own`, bin: {own: `./cli.js`}}};
       const dir = await makeProject([root, own]);

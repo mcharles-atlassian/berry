@@ -198,8 +198,8 @@ const aliasTarget = (name: string, range: string) => range.match(/^npm:((?:@[^/@
 
 /**
  * getPackageAccessibleBinaries for a workspace, without the project: its own bins, then those of each dependency
- * and devDependency (in WorkspaceResolver's order; a later one wins a name), each dependency found where Node
- * finds it from the workspace. Dependencies that are not installed are skipped, as Yarn skips them.
+ * and devDependency (in the install state's order, sorted by `name@`; a later one wins a name), each dependency
+ * found where Node finds it from the workspace. Dependencies that are not installed are skipped, as Yarn skips them.
  */
 export function resolveWorkspaceBinaries(workspace: FastWorkspace, projectCwd: NativePath): FastBinaries {
   const cached = binariesCache.get(workspace.cwd);
@@ -218,8 +218,9 @@ export function resolveWorkspaceBinaries(workspace: FastWorkspace, projectCwd: N
   if (own !== null) {
     addBins(own, workspace.cwd);
 
+    // the order of the workspace's package in the install state (sorted by `name@`); a later binary wins a name
     const dependencies = new Map([...own.dependencies, ...own.devDependencies]);
-    for (const descriptor of dependencies.values()) {
+    for (const descriptor of miscUtils.sortMap(dependencies.values(), descriptor => `${structUtils.stringifyIdent(descriptor)}@`)) {
       const name = structUtils.stringifyIdent(descriptor);
       const found = findDependencyFolder(name, aliasTarget(name, descriptor.range), workspace.cwd, projectCwd);
       if (found === null || found.manifest.bin.size === 0)
