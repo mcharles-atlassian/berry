@@ -33,17 +33,13 @@ export default class WorkspaceCommand extends BaseCommand {
   async execute() {
     const configuration = await Configuration.find(this.context.cwd, this.context.plugins);
 
-    // AFM's fast path: the workspace's folder comes from yarn.lock, without loading the project
+    // AFM: the folder comes from yarn.lock, without loading the project (see afmScripts)
     if (configuration.projectCwd !== null && configuration.get(`enableAfmScriptsFastPath`)) {
-      const decision = afmScripts.decideWorkspace({
-        projectCwd: npath.fromPortablePath(configuration.projectCwd),
-        startingCwd: npath.fromPortablePath(this.context.cwd),
-        name: this.workspaceName,
-      });
+      const found = afmScripts.findWorkspace({projectCwd: npath.fromPortablePath(configuration.projectCwd), name: this.workspaceName});
+      if (found.cwd === null)
+        throw new UsageError(`Workspace '${this.workspaceName}' not found. Did you mean any of the following:\n  - ${found.names.join(`\n  - `)}?`);
 
-      if (decision.path === `fast`) {
-        return this.cli.run([this.commandName, ...this.args], {cwd: npath.toPortablePath(decision.cwd)});
-      }
+      return this.cli.run([this.commandName, ...this.args], {cwd: npath.toPortablePath(found.cwd)});
     }
 
     const {project, workspace: cwdWorkspace} = await Project.find(configuration, this.context.cwd);

@@ -1,40 +1,52 @@
-// A fast path for `yarn run <name>`, `yarn <name>` and `yarn workspace <workspace> <name>` (AFM).
+// `yarn run <name>`, `yarn <name>` and `yarn workspace <workspace> <name>` the way `afm run` and `afm workspace` run
+// scripts, without loading the project (AFM).
 //
-// The normal path loads the whole project and restores the install state before it runs anything (about 3.5 s
-// in AFM, up to 15 s when the lockfile changed since the last install). Most of that is only used to find the
-// workspace and the binaries its dependencies expose. The fast path finds both without a project:
+// The normal path loads the whole project and restores the install state before it runs anything (about 3.5 s in
+// AFM). With the `enableAfmScriptsFastPath` setting (plugin-essentials, off by default) these commands never load
+// it. As `afm run`:
 //
-//   - the workspace: the nearest folder with a package.json (as `Project.find` does), which must be one of the
-//     `name@workspace:path` resolutions in yarn.lock, under the same name;
-//   - its binaries: its own `bin` entries and those of its dependencies and devDependencies, each dependency found
-//     where Node finds it from the workspace (which is where the node-modules linker placed it for that
-//     workspace).
+//   - scripts: the first package.json with that script, from the cwd up to the project root (-T: the root only);
+//   - they run as `sh -c '<script> "$@"' afm-script <args...>` in that package's folder (`"$@"` is not added when the
+//     script already uses it);
+//   - PATH: the `node_modules/.bin` folder of each folder with a package.json from the cwd up to the project root,
+//     nearest first.
 //
-// So it only applies with `nodeLinker: node-modules` (RunCommand checks).
+// Where `afm run` has nothing or differs, Yarn's behaviour stays:
 //
-// Everything after that is Yarn's own code: `makeScriptEnv` for the environment (with the plugins'
-// `setupScriptEnvironment` hooks), the same PATH wrappers, the plugins' `wrapScriptExecution` hooks, and
-// `@yarnpkg/shell` to run the script, so shell semantics, argument handling and globbing are unchanged.
-// Anything the fast path cannot place takes the normal path. The hooks get a minimal project: if a hook reads
-// anything it does not hold before the script starts, the command takes the normal path too.
+//   - binaries (`yarn <bin>`, and first on a script's PATH): the bins of the package's dependencies and
+//     devDependencies, as Yarn picks them. A `.bin` folder holds the bin the hoister placed there, often another
+//     package or version than the one the package depends on (AFM: playwright, jest, webpack, prettier). A name none
+//     of them has comes from the `.bin` folders. Node bins run with Yarn's node (and --inspect / --require) in the cwd;
+//   - a colon script that no ancestor defines runs where exactly one workspace of yarn.lock defines it;
+//   - the environment is Yarn's (`makeScriptEnv`: INIT_CWD, PROJECT_CWD, npm_*, the `node` / `yarn` / `run`
+//     wrappers), and plugins' `setupScriptEnvironment` and `wrapScriptExecution` hooks run with a minimal project
+//     (a hook that reads more of it is an error);
+//   - `yarn workspace <name> <command>` runs any Yarn command, in the folder yarn.lock gives;
+//   - errors are Yarn's.
 //
-// Switch: the `enableAfmScriptsFastPath` setting (plugin-essentials), off by default; as with any setting,
-// `YARN_ENABLE_AFM_SCRIPTS_FAST_PATH=0` (or 1) overrides it for one call.
+// As with any setting, `YARN_ENABLE_AFM_SCRIPTS_FAST_PATH=0` (or 1) overrides it for one call.
 
 import {Filename, NativePath, PortablePath, npath, ppath, xfs} from '@yarnpkg/fslib';
-import {execute}                                              from '@yarnpkg/shell';
+import {UsageError}                                           from 'clipanion';
 import fs                                                     from 'fs';
 import path                                                   from 'path';
 import {Readable, Writable}                                   from 'stream';
 
 import type {Configuration}                                   from './Configuration';
-import {Manifest}                                             from './Manifest';
 import type {Project}                                         from './Project';
 import * as execUtils                                         from './execUtils';
-import * as miscUtils                                         from './miscUtils';
+import * as hashUtils                                         from './hashUtils';
 import * as scriptUtils                                       from './scriptUtils';
 import * as structUtils                                       from './structUtils';
 import type {Locator}                                         from './types';
+
+const readJson = (p: string): any => {
+  try {
+    return JSON.parse(fs.readFileSync(p, `utf8`));
+  } catch {
+    return null;
+  }
+};
 
 // --- Workspaces from yarn.lock ---------------------------------------------------------------------------
 
@@ -83,43 +95,18 @@ export function readLockedWorkspaces(projectCwd: NativePath): LockedWorkspaces |
   return result;
 }
 
-const readJson = (p: string): any => {
-  try {
-    return JSON.parse(fs.readFileSync(p, `utf8`));
-  } catch {
-    return null;
-  }
-};
+// --- Packages ---------------------------------------------------------------------------------------------
 
-export type FastWorkspace = LockedWorkspace & {
+export type FastPackage = {
+  cwd: NativePath;
+  /** relative to the project, `.` for the top-level workspace */
+  relativeCwd: PortablePath;
   manifestPath: NativePath;
   raw: {[key: string]: any};
   scripts: Map<string, string>;
+  /** `<name>@workspace:<relativeCwd>`, named as Workspace names it (anonymous packages included) */
   locator: Locator;
 };
-
-/** A locked workspace whose package.json still has the locked name, with its scripts as Manifest reads them */
-function loadWorkspace(locked: LockedWorkspace): FastWorkspace | null {
-  const manifestPath = path.join(locked.cwd, Filename.manifest);
-  const raw = readJson(manifestPath);
-  if (raw === null || typeof raw !== `object` || raw.name !== locked.name)
-    return null;
-
-  let ident;
-  try {
-    ident = structUtils.parseIdent(locked.name);
-  } catch {
-    return null;
-  }
-
-  const scripts = new Map<string, string>();
-  if (raw.scripts && typeof raw.scripts === `object`)
-    for (const [key, value] of Object.entries(raw.scripts))
-      if (typeof value === `string`)
-        scripts.set(key, value);
-
-  return {...locked, manifestPath, raw, scripts, locator: structUtils.makeLocator(ident, `workspace:${locked.relativeCwd}`)};
-}
 
 /** `Project.find`'s package folder: the nearest folder with a package.json, from the starting folder up to the project */
 export function findPackageCwd(startingCwd: NativePath, projectCwd: NativePath): NativePath {
@@ -133,50 +120,92 @@ export function findPackageCwd(startingCwd: NativePath, projectCwd: NativePath):
   }
 }
 
-// --- Binaries -------------------------------------------------------------------------------------------
-
-export type FastBinaries = Map<string, [null, NativePath, boolean]>;
-
-const binariesCache = new Map<NativePath, FastBinaries>();
-
-const loadManifest = (manifestPath: string): Manifest | null => {
+/** The package.json in `cwd`, with its scripts as Manifest reads them (string values only) */
+export function loadPackage(cwd: NativePath, projectCwd: NativePath): FastPackage | null {
+  const manifestPath = path.join(cwd, Filename.manifest);
   const raw = readJson(manifestPath);
-  if (raw === null || typeof raw !== `object`)
+  if (raw === null || typeof raw !== `object` || Array.isArray(raw))
     return null;
 
-  const manifest = new Manifest();
-  try {
-    manifest.load(raw);
-  } catch {
-    return null;
-  }
-  return manifest;
-};
+  const relativeCwd = (npath.toPortablePath(path.relative(projectCwd, cwd)) || PortablePath.dot) as PortablePath;
 
-/**
- * Where Node (and so the node-modules hoister's layout) finds `name` from `fromCwd`, up to the project root. A folder
- * whose package.json names another package is skipped: leftovers of older installs (or other package managers) that
- * Yarn's own install state does not know about.
- */
-function findDependencyFolder(name: string, expectedNames: Set<string>, fromCwd: NativePath, projectCwd: NativePath): {folder: NativePath, manifest: Manifest} | null {
-  for (let dir = fromCwd; ; dir = path.dirname(dir)) {
-    const candidate = path.join(dir, `node_modules`, name);
-    const manifest = fs.existsSync(path.join(candidate, Filename.manifest)) ? loadManifest(path.join(candidate, Filename.manifest)) : null;
-    if (manifest !== null && manifest.name !== null && expectedNames.has(structUtils.stringifyIdent(manifest.name)))
-      return {folder: candidate, manifest};
-    if (dir === projectCwd || path.dirname(dir) === dir)
-      return null;
+  let ident = null;
+  if (typeof raw.name === `string`) {
+    try {
+      ident = structUtils.parseIdent(raw.name);
+    } catch {}
   }
+
+  // as Workspace names a workspace without a name
+  if (ident === null) {
+    const candidate = cwd === projectCwd ? `root-workspace` : (path.basename(cwd) || `unnamed-workspace`);
+    ident = structUtils.makeIdent(null, `${candidate}-${hashUtils.makeHash<string>(relativeCwd).substring(0, 6)}`);
+  }
+
+  const scripts = new Map<string, string>();
+  if (raw.scripts && typeof raw.scripts === `object`)
+    for (const [key, value] of Object.entries(raw.scripts))
+      if (typeof value === `string`)
+        scripts.set(key, value);
+
+  return {cwd, relativeCwd, manifestPath, raw, scripts, locator: structUtils.makeLocator(ident, `workspace:${relativeCwd}`)};
+}
+
+// --- Binaries ---------------------------------------------------------------------------------------------
+
+/** `afm run`'s PATH: the `node_modules/.bin` folder of each folder with a package.json from `cwd` up to the project, nearest first */
+export function binFolders(cwd: NativePath, projectCwd: NativePath): Array<NativePath> {
+  const folders: Array<NativePath> = [];
+  for (let dir = path.resolve(cwd); ; dir = path.dirname(dir)) {
+    const folder = path.join(dir, `node_modules/.bin`);
+    if (fs.existsSync(path.join(dir, Filename.manifest)) && fs.existsSync(folder))
+      folders.push(folder);
+    if (dir === projectCwd || path.dirname(dir) === dir) {
+      return folders;
+    }
+  }
+}
+
+/** A package.json's `bin` field, as Manifest reads it */
+function binEntries(raw: {[key: string]: any}): Array<[string, string]> {
+  if (typeof raw.bin === `string`) {
+    if (raw.bin.trim() === `` || typeof raw.name !== `string`)
+      return [];
+    try {
+      return [[structUtils.parseIdent(raw.name).name, raw.bin]];
+    } catch {
+      return [];
+    }
+  }
+
+  const entries: Array<[string, string]> = [];
+  if (typeof raw.bin === `object` && raw.bin !== null) {
+    for (const [key, value] of Object.entries(raw.bin)) {
+      if (typeof value !== `string` || value.trim() === ``)
+        continue;
+      try {
+        entries.push([structUtils.parseIdent(key).name, value]);
+      } catch {}
+    }
+  }
+  return entries;
 }
 
 const aliasTarget = (range: unknown) => typeof range === `string` ? range.match(/^npm:((?:@[^/@]+\/)?[^@/]+)@/)?.[1] ?? null : null;
 
+const manifestCache = new Map<string, any>();
+const readManifest = (p: string) => {
+  if (!manifestCache.has(p))
+    manifestCache.set(p, readJson(p));
+  return manifestCache.get(p);
+};
+
 /**
- * The packages a dependency may install: itself, or the target of an `npm:<name>@<range>` alias in its range, in
- * the range AFM's root-protocol plugin gives a `root:` range (the product folder's resolutions, dependencies,
- * devDependencies, then the AFM root's), or in a root resolution for its name (which applies to every range).
+ * The packages a dependency may install: itself, the target of an `npm:<name>@<range>` alias, the range AFM's
+ * root-protocol plugin gives a `root:` range (the product folder's resolutions, dependencies, devDependencies, then
+ * the AFM root's), or a root resolution for its name (which applies to every range).
  */
-function expectedPackageNames(name: string, range: string, workspace: FastWorkspace, projectCwd: NativePath) {
+function expectedPackageNames(name: string, range: unknown, pkg: FastPackage, projectCwd: NativePath) {
   const names = new Set([name]);
   const add = (candidate: unknown) => {
     const target = aliasTarget(candidate);
@@ -186,13 +215,13 @@ function expectedPackageNames(name: string, range: string, workspace: FastWorksp
   };
 
   const pick = (raw: any) => raw?.resolutions?.[name] ?? raw?.dependencies?.[name] ?? raw?.devDependencies?.[name];
-  const rootRaw = readJson(path.join(projectCwd, Filename.manifest));
+  const rootRaw = readManifest(path.join(projectCwd, Filename.manifest));
 
   add(range);
   add(rootRaw?.resolutions?.[name]);
-  if (range.startsWith(`root:`)) {
+  if (typeof range === `string` && range.startsWith(`root:`)) {
     const product = rootRaw?.name === `atlassian-frontend-monorepo`
-      ? readJson(path.join(projectCwd, workspace.relativeCwd.split(`/`)[0], Filename.manifest))
+      ? readManifest(path.join(projectCwd, pkg.relativeCwd.split(`/`)[0], Filename.manifest))
       : null;
     add(pick(product) ?? pick(rootRaw));
   }
@@ -200,166 +229,190 @@ function expectedPackageNames(name: string, range: string, workspace: FastWorksp
   return names;
 }
 
+const yarnBinariesCache = new Map<NativePath, scriptUtils.PackageAccessibleBinaries>();
+
 /**
- * getPackageAccessibleBinaries for a workspace, without the project: its own bins, then those of each dependency
- * and devDependency (in the install state's order, sorted by `name@`; a later one wins a name), each dependency
- * found where Node finds it from the workspace. Dependencies that are not installed are skipped, as Yarn skips them.
+ * getPackageAccessibleBinaries without the project: the package's own bins, then those of each dependency and
+ * devDependency (sorted by `name@`, as in the install state; a later one wins a name), each found where Node finds it
+ * from the package. A folder whose package.json names another package is skipped (leftovers Yarn doesn't know about).
  */
-export function resolveWorkspaceBinaries(workspace: FastWorkspace, projectCwd: NativePath): FastBinaries {
-  const cached = binariesCache.get(workspace.cwd);
+export function yarnBinaries(pkg: FastPackage, projectCwd: NativePath): scriptUtils.PackageAccessibleBinaries {
+  const cached = yarnBinariesCache.get(pkg.cwd);
   if (cached)
     return cached;
 
-  const binaries: FastBinaries = new Map();
-  const addBins = (manifest: Manifest, location: NativePath) => {
-    for (const [name, target] of manifest.bin) {
-      const binaryPath = path.resolve(location, npath.fromPortablePath(target));
-      binaries.set(name, [null, binaryPath, scriptUtils.isNodeScript(npath.toPortablePath(binaryPath))]);
+  const binaries: scriptUtils.PackageAccessibleBinaries = new Map();
+  const addBins = (raw: any, location: NativePath) => {
+    for (const [name, target] of binEntries(raw)) {
+      const binaryPath = path.resolve(location, target);
+      binaries.set(name, [pkg.locator, binaryPath, scriptUtils.isNodeScript(npath.toPortablePath(binaryPath))]);
     }
   };
 
-  const own = loadManifest(workspace.manifestPath);
-  if (own !== null) {
-    addBins(own, workspace.cwd);
+  addBins(pkg.raw, pkg.cwd);
 
-    // the order of the workspace's package in the install state (sorted by `name@`); a later binary wins a name
-    const dependencies = new Map([...own.dependencies, ...own.devDependencies]);
-    for (const descriptor of miscUtils.sortMap(dependencies.values(), descriptor => `${structUtils.stringifyIdent(descriptor)}@`)) {
-      const name = structUtils.stringifyIdent(descriptor);
-      const found = findDependencyFolder(name, expectedPackageNames(name, descriptor.range, workspace, projectCwd), workspace.cwd, projectCwd);
-      if (found === null || found.manifest.bin.size === 0)
-        continue;
-
-      const {folder, manifest} = found;
-
-      // workspaces are linked into node_modules; Yarn locates them at their own folder
-      let location = folder;
-      try {
-        if (fs.lstatSync(folder).isSymbolicLink()) {
-          location = fs.realpathSync(folder);
+  const ranges = new Map<string, unknown>([...Object.entries(pkg.raw.dependencies ?? {}), ...Object.entries(pkg.raw.devDependencies ?? {})]);
+  for (const name of [...ranges.keys()].sort((a, b) => `${a}@` < `${b}@` ? -1 : `${a}@` > `${b}@` ? 1 : 0)) {
+    const expected = expectedPackageNames(name, ranges.get(name), pkg, projectCwd);
+    for (let dir = pkg.cwd; ; dir = path.dirname(dir)) {
+      const folder = path.join(dir, `node_modules`, name);
+      const raw = readJson(path.join(folder, Filename.manifest));
+      if (raw !== null && typeof raw.name === `string` && expected.has(raw.name)) {
+        if (raw.bin) {
+          // workspaces are linked into node_modules; Yarn locates them at their own folder
+          let location = folder;
+          try {
+            if (fs.lstatSync(folder).isSymbolicLink()) {
+              location = fs.realpathSync(folder);
+            }
+          } catch {}
+          addBins(raw, location);
         }
-      } catch {}
-
-      addBins(manifest, location);
-    }
-  }
-
-  binariesCache.set(workspace.cwd, binaries);
-  return binaries;
-}
-
-// --- Decision -------------------------------------------------------------------------------------------
-
-export type FastPlan =
-  | {path: `fast`, kind: `script`, workspace: FastWorkspace, scriptName: string, script: string}
-  | {path: `fast`, kind: `colon`, workspace: FastWorkspace, scriptName: string, script: string}
-  | {path: `fast`, kind: `bin`, workspace: FastWorkspace, binName: string, binaryPath: NativePath, isScript: boolean}
-  | {path: `normal`, reason: string};
-
-export type DecideOptions = {
-  projectCwd: NativePath;
-  startingCwd: NativePath;
-  name: string;
-};
-
-/** What `yarn run <name>` does, worked out without the project; mirrors RunCommand.execute's order */
-export function decideRun({projectCwd, startingCwd, name}: DecideOptions): FastPlan {
-  const locked = readLockedWorkspaces(projectCwd);
-  if (locked === null)
-    return {path: `normal`, reason: `no-lockfile`};
-
-  // Yarn needs the linker's state to find any binary, and stops with "running an install might help" without it
-  if (!fs.existsSync(path.join(projectCwd, `node_modules/.yarn-state.yml`)))
-    return {path: `normal`, reason: `not-installed`};
-
-  const packageCwd = findPackageCwd(startingCwd, projectCwd);
-  const lockedWorkspace = locked.byCwd.get(packageCwd);
-  if (!lockedWorkspace)
-    return {path: `normal`, reason: `not-a-locked-workspace`};
-
-  const workspace = loadWorkspace(lockedWorkspace);
-  if (workspace === null)
-    return {path: `normal`, reason: `workspace-changed-since-install`};
-
-  // 1. the workspace's own script
-  const script = workspace.scripts.get(name);
-  if (typeof script !== `undefined`)
-    return {path: `fast`, kind: `script`, workspace, scriptName: name, script};
-
-  // 2. a binary of the workspace or one of its dependencies
-  const binary = resolveWorkspaceBinaries(workspace, projectCwd).get(name);
-  if (binary)
-    return {path: `fast`, kind: `bin`, workspace, binName: name, binaryPath: binary[1], isScript: binary[2]};
-
-  // 3. a script with a colon defined by exactly one workspace of the project
-  if (name.includes(`:`)) {
-    const index = colonScriptIndex(locked);
-    if (index === null)
-      return {path: `normal`, reason: `workspace-changed-since-install`};
-
-    const candidates = index.get(name) ?? [];
-    if (candidates.length === 1)
-      return {path: `fast`, kind: `colon`, workspace: candidates[0], scriptName: name, script: candidates[0].scripts.get(name)!};
-
-    return {path: `normal`, reason: candidates.length === 0 ? `not-found` : `colon-ambiguous`};
-  }
-
-  return {path: `normal`, reason: `not-found`};
-}
-
-const colonIndexCache = new Map<NativePath, Map<string, Array<FastWorkspace>> | null>();
-
-/** Every locked workspace's scripts with a colon in the name (null if a workspace changed since the install) */
-function colonScriptIndex(locked: LockedWorkspaces) {
-  const cached = colonIndexCache.get(locked.projectCwd);
-  if (typeof cached !== `undefined`)
-    return cached;
-
-  let index: Map<string, Array<FastWorkspace>> | null = new Map();
-  for (const other of locked.byCwd.values()) {
-    const loaded = loadWorkspace(other);
-    if (loaded === null) {
-      index = null;
-      break;
-    }
-    for (const scriptName of loaded.scripts.keys()) {
-      if (scriptName.includes(`:`)) {
-        miscUtils.getArrayWithDefault(index, scriptName).push(loaded);
+        break;
+      }
+      if (dir === projectCwd || path.dirname(dir) === dir) {
+        break;
       }
     }
   }
 
-  colonIndexCache.set(locked.projectCwd, index);
-  return index;
+  yarnBinariesCache.set(pkg.cwd, binaries);
+  return binaries;
 }
 
-/** What `yarn workspace <name> ...` runs in, without the project */
-export function decideWorkspace({projectCwd, startingCwd, name}: DecideOptions): {path: `fast`, cwd: NativePath} | {path: `normal`, reason: string} {
+export type FastBinary = {binaryPath: NativePath, isNodeScript: boolean};
+
+/** `yarn <bin>`: Yarn's binary for the package, else the first in `afm run`'s PATH folders */
+export function findBinary(name: string, pkg: FastPackage, {cwd, projectCwd}: {cwd: NativePath, projectCwd: NativePath}): FastBinary | null {
+  if (name === `` || name === `.` || name === `..` || name.includes(`/`) || name.includes(`\\`))
+    return null;
+
+  const binary = yarnBinaries(pkg, projectCwd).get(name);
+  if (binary)
+    return {binaryPath: binary[1], isNodeScript: binary[2]};
+
+  for (const folder of binFolders(cwd, projectCwd)) {
+    let binaryPath: NativePath;
+    try {
+      binaryPath = fs.realpathSync(path.join(folder, name));
+    } catch {
+      continue;
+    }
+    return {binaryPath, isNodeScript: scriptUtils.isNodeScript(npath.toPortablePath(binaryPath))};
+  }
+
+  return null;
+}
+
+// --- Colon scripts ----------------------------------------------------------------------------------------
+
+const colonIndexCache = new Map<NativePath, Map<string, Array<FastPackage>>>();
+
+/** The workspaces of yarn.lock (as their package.json now reads) that define `name` */
+export function colonScriptWorkspaces(projectCwd: NativePath, name: string): Array<FastPackage> {
+  let index = colonIndexCache.get(projectCwd);
+  if (!index) {
+    index = new Map();
+    for (const locked of readLockedWorkspaces(projectCwd)?.byCwd.values() ?? []) {
+      const pkg = loadPackage(locked.cwd, projectCwd);
+      for (const scriptName of pkg?.scripts.keys() ?? []) {
+        if (scriptName.includes(`:`)) {
+          const list = index.get(scriptName) ?? [];
+          list.push(pkg!);
+          index.set(scriptName, list);
+        }
+      }
+    }
+    colonIndexCache.set(projectCwd, index);
+  }
+
+  return index.get(name) ?? [];
+}
+
+// --- What to run ------------------------------------------------------------------------------------------
+
+export type FastPlan =
+  | {kind: `script`, pkg: FastPackage, scriptName: string, script: string}
+  | ({kind: `bin`, pkg: FastPackage, binName: string} & FastBinary)
+  | {kind: `missing`, pkg: FastPackage};
+
+export type PlanOptions = {
+  projectCwd: NativePath;
+  startingCwd: NativePath;
+  name: string;
+  /** -T: the top-level workspace only */
+  topLevel?: boolean;
+  /** -B: binaries only */
+  binariesOnly?: boolean;
+};
+
+/** The first package.json with the script, from `startingCwd` up to the project (`afm run`'s lookup) */
+export function findScript(startingCwd: NativePath, projectCwd: NativePath, name: string): FastPackage | null {
+  for (let dir = path.resolve(startingCwd); ; dir = path.dirname(dir)) {
+    const pkg = fs.existsSync(path.join(dir, Filename.manifest)) ? loadPackage(dir, projectCwd) : null;
+    if (pkg?.scripts.has(name))
+      return pkg;
+    if (dir === projectCwd || path.dirname(dir) === dir) {
+      return null;
+    }
+  }
+}
+
+/** What `yarn run <name>` runs: `afm run`'s script, else a binary of the nearest package, else a colon script defined once */
+export function planRun({projectCwd, startingCwd, name, topLevel = false, binariesOnly = false}: PlanOptions): FastPlan {
+  const packageCwd = topLevel ? projectCwd : findPackageCwd(startingCwd, projectCwd);
+  const pkg = loadPackage(packageCwd, projectCwd);
+  if (pkg === null)
+    throw new UsageError(`Couldn't read ${path.join(packageCwd, Filename.manifest)}`);
+
+  if (!binariesOnly) {
+    const owner = topLevel ? (pkg.scripts.has(name) ? pkg : null) : findScript(startingCwd, projectCwd, name);
+    if (owner) {
+      return {kind: `script`, pkg: owner, scriptName: name, script: owner.scripts.get(name)!};
+    }
+  }
+
+  const binary = findBinary(name, pkg, {cwd: topLevel ? projectCwd : startingCwd, projectCwd});
+  if (binary)
+    return {kind: `bin`, pkg, binName: name, ...binary};
+
+  if (!topLevel && !binariesOnly && name.includes(`:`)) {
+    const candidates = colonScriptWorkspaces(projectCwd, name);
+    if (candidates.length === 1) {
+      return {kind: `script`, pkg: candidates[0], scriptName: name, script: candidates[0].scripts.get(name)!};
+    }
+  }
+
+  return {kind: `missing`, pkg};
+}
+
+/** The folder `yarn workspace <name>` runs in (yarn.lock, then the locked workspaces' package.json), or every name */
+export function findWorkspace({projectCwd, name}: {projectCwd: NativePath, name: string}): {cwd: NativePath} | {cwd: null, names: Array<string>} {
   const locked = readLockedWorkspaces(projectCwd);
-  if (locked === null)
-    return {path: `normal`, reason: `no-lockfile`};
+  const hit = locked?.byName.get(name);
+  if (hit && readJson(path.join(hit.cwd, Filename.manifest))?.name === name)
+    return {cwd: hit.cwd};
 
-  // Yarn refuses `yarn workspace` outside a workspace
-  const cwdWorkspace = locked.byCwd.get(findPackageCwd(startingCwd, projectCwd));
-  if (!cwdWorkspace || loadWorkspace(cwdWorkspace) === null)
-    return {path: `normal`, reason: `cwd-not-a-locked-workspace`};
+  // renamed since the last install: the package.json names it
+  const names = new Set<string>();
+  for (const workspace of locked?.byCwd.values() ?? []) {
+    const current = readJson(path.join(workspace.cwd, Filename.manifest))?.name;
+    if (current === name)
+      return {cwd: workspace.cwd};
+    if (typeof current === `string`) {
+      names.add(current);
+    }
+  }
 
-  const target = locked.byName.get(name);
-  if (!target)
-    return {path: `normal`, reason: `workspace-not-locked`};
-
-  if (loadWorkspace(target) === null)
-    return {path: `normal`, reason: `workspace-changed-since-install`};
-
-  return {path: `fast`, cwd: target.cwd};
+  return {cwd: null, names: [...names].sort()};
 }
 
 // --- The minimal project the hooks see --------------------------------------------------------------------
 
-/** Thrown when a hook reads a part of the project the fast path does not hold */
-export class FastPathStubAccess extends Error {
+/** Thrown when a plugin hook reads a part of the project the fast path does not hold */
+export class FastPathStubAccess extends UsageError {
   constructor(public property: string) {
-    super(`The AFM script fast path has no ${property}`);
+    super(`A Yarn plugin read ${property}, which enableAfmScriptsFastPath does not provide; set YARN_ENABLE_AFM_SCRIPTS_FAST_PATH=0 for this call, or add it to the fast path's project`);
   }
 }
 
@@ -371,52 +424,67 @@ const guard = <T extends object>(what: string, target: T): T => new Proxy(target
   },
 });
 
-function makeProjectStub(configuration: Configuration, projectCwd: NativePath, workspace: FastWorkspace): Project {
-  const workspaceStub = (ws: FastWorkspace, project: any) => guard(`workspace`, {
-    project,
-    cwd: npath.toPortablePath(ws.cwd),
-    relativeCwd: ws.relativeCwd,
-    anchoredLocator: ws.locator,
-    locator: ws.locator,
+function makeProjectStub(configuration: Configuration, projectCwd: NativePath, pkg: FastPackage): Project {
+  const workspaceStub = (target: FastPackage) => guard(`workspace`, {
+    project: null as any,
+    cwd: npath.toPortablePath(target.cwd),
+    relativeCwd: target.relativeCwd,
+    anchoredLocator: target.locator,
+    locator: target.locator,
     manifest: guard(`manifest`, {
-      raw: ws.raw,
-      name: ws.locator,
-      version: typeof ws.raw.version === `string` ? ws.raw.version : null,
-      scripts: ws.scripts,
+      raw: target.raw,
+      name: target.locator,
+      version: typeof target.raw.version === `string` ? target.raw.version : null,
+      scripts: target.scripts,
     }),
   });
+
+  const targets = [pkg];
+  const rootPkg = pkg.cwd === projectCwd ? null : loadPackage(projectCwd, projectCwd);
+  if (rootPkg !== null)
+    targets.push(rootPkg);
+
+  const workspaces = targets.map(target => ({target, stub: workspaceStub(target)}));
+  const root = workspaces.find(({target}) => target.cwd === projectCwd)?.stub ?? null;
+
+  const byCwd = (cwd: PortablePath) => workspaces.find(({target}) => npath.toPortablePath(target.cwd) === cwd)?.stub;
+  const byLocator = (locator: Locator) => workspaces.find(({target}) => target.locator.locatorHash === locator.locatorHash)?.stub;
 
   const project: any = {
     cwd: npath.toPortablePath(projectCwd),
     configuration,
-  };
-
-  const target = workspaceStub(workspace, null);
-  const rootLocked = readLockedWorkspaces(projectCwd)?.byCwd.get(projectCwd);
-  const rootLoaded = rootLocked ? loadWorkspace(rootLocked) : null;
-  const root = rootLoaded ? workspaceStub(rootLoaded, null) : null;
-
-  project.topLevelWorkspace = root ?? guard(`topLevelWorkspace`, {});
-  project.tryWorkspaceByLocator = (locator: Locator) => {
-    if (locator.locatorHash === workspace.locator.locatorHash)
-      return target;
-    if (rootLoaded && root && locator.locatorHash === rootLoaded.locator.locatorHash)
-      return root;
-    throw new FastPathStubAccess(`project.tryWorkspaceByLocator(other)`);
-  };
-  project.tryWorkspaceByIdent = () => {
-    throw new FastPathStubAccess(`project.tryWorkspaceByIdent`);
+    topLevelWorkspace: root ?? guard(`topLevelWorkspace`, {}),
+    tryWorkspaceByLocator: (locator: Locator) => {
+      const stub = byLocator(locator);
+      if (!stub)
+        throw new FastPathStubAccess(`project.tryWorkspaceByLocator(${structUtils.stringifyLocator(locator)})`);
+      return stub;
+    },
+    tryWorkspaceByCwd: (cwd: PortablePath) => {
+      const stub = byCwd(cwd);
+      if (!stub)
+        throw new FastPathStubAccess(`project.tryWorkspaceByCwd(${cwd})`);
+      return stub;
+    },
+    getWorkspaceByCwd: (cwd: PortablePath) => {
+      const stub = byCwd(cwd);
+      if (!stub)
+        throw new FastPathStubAccess(`project.getWorkspaceByCwd(${cwd})`);
+      return stub;
+    },
+    tryWorkspaceByIdent: () => {
+      throw new FastPathStubAccess(`project.tryWorkspaceByIdent`);
+    },
   };
 
   const guarded = guard(`project`, project);
-  (target as any).project = guarded;
-  if (root)
-    (root as any).project = guarded;
+  for (const {stub} of workspaces)
+    (stub as any).project = guarded;
 
   return guarded;
 }
 
-// --- Running ------------------------------------------------------------------------------------------------
+// --- Running ----------------------------------------------------------------------------------------------
 
 export type ExecuteFastOptions = {
   configuration: Configuration;
@@ -424,66 +492,57 @@ export type ExecuteFastOptions = {
   /** the command's cwd (binaries run there, as `yarn <bin>` does) */
   cwd: NativePath;
   args: Array<string>;
+  /** --inspect, --inspect-brk, --require: for node binaries, as RunCommand passes them */
+  nodeArgs?: Array<string>;
   stdin: Readable | null;
   stdout: Writable;
   stderr: Writable;
 };
 
-/** Thrown when the fast path gave up before the script started; the caller takes the normal path */
-export class FastPathNotStarted extends Error {
-  constructor(public reason: string) {
-    super(`The AFM script fast path did not start: ${reason}`);
-  }
+/** `sh -c` script: the arguments are appended as `"$@"` unless the script already uses `$@` */
+export function shellScript(script: string, args: Array<string>) {
+  return args.length === 0 || script.includes(`$@`) || script.includes(`\${@}`)
+    ? script
+    : `${script} "$@"`;
 }
 
-/**
- * Runs a fast plan as executePackageScript (script, colon) or executePackageAccessibleBinary (bin) would, with
- * the project replaced by what the plan holds. Throws FastPathNotStarted if a hook needs more than that before
- * anything ran.
- */
-export async function executeFastPlan(plan: FastPlan & {path: `fast`}, {configuration, projectCwd, cwd, args, stdin, stdout, stderr}: ExecuteFastOptions): Promise<number> {
-  let started = false;
+export async function executeFastPlan(plan: Exclude<FastPlan, {kind: `missing`}>, {configuration, projectCwd, cwd, args, nodeArgs = [], stdin, stdout, stderr}: ExecuteFastOptions): Promise<number> {
+  return await xfs.mktempPromise(async binFolder => {
+    const {pkg} = plan;
+    const project = makeProjectStub(configuration, projectCwd, pkg);
 
-  try {
-    return await xfs.mktempPromise(async binFolder => {
-      const project = makeProjectStub(configuration, projectCwd, plan.workspace);
-      const locator = plan.workspace.locator;
-      const binaries = resolveWorkspaceBinaries(plan.workspace, projectCwd) as unknown as scriptUtils.PackageAccessibleBinaries;
+    // PATH: Yarn's wrappers and the package's binaries (in binFolder), then `afm run`'s folders, then the inherited PATH
+    const inherited = configuration.env.PATH ?? process.env.PATH;
+    const baseEnv = {...configuration.env, PATH: [...binFolders(cwd, projectCwd), ...inherited ? [inherited] : []].join(npath.delimiter)};
 
-      if (plan.kind === `bin`) {
-        const env = await scriptUtils.makeScriptEnv({project, locator, binFolder});
-        await scriptUtils.installBinaries(env.BERRY_BIN_FOLDER as PortablePath, binaries);
+    if (plan.kind === `bin`) {
+      const env = await scriptUtils.makeScriptEnv({project, locator: pkg.locator, binFolder, baseEnv});
+      await scriptUtils.installBinaries(binFolder, yarnBinaries(pkg, projectCwd));
 
-        started = true;
-        const result = plan.isScript
-          ? await execUtils.pipevp(process.execPath, [plan.binaryPath, ...args], {cwd: npath.toPortablePath(cwd), env, stdin, stdout, stderr})
-          : await execUtils.pipevp(plan.binaryPath, args, {cwd: npath.toPortablePath(cwd), env, stdin, stdout, stderr});
+      const result = plan.isNodeScript
+        ? await execUtils.pipevp(process.execPath, [...nodeArgs, plan.binaryPath, ...args], {cwd: npath.toPortablePath(cwd), env, stdin, stdout, stderr})
+        : await execUtils.pipevp(plan.binaryPath, args, {cwd: npath.toPortablePath(cwd), env, stdin, stdout, stderr});
 
-        return result.code;
-      }
+      return result.code;
+    }
 
-      const env = await scriptUtils.makeScriptEnv({project, locator, binFolder, lifecycleScript: plan.scriptName});
-      await scriptUtils.installBinaries(binFolder, binaries);
+    const env = await scriptUtils.makeScriptEnv({project, locator: pkg.locator, binFolder, lifecycleScript: plan.scriptName, baseEnv});
+    await scriptUtils.installBinaries(binFolder, yarnBinaries(pkg, projectCwd));
 
-      const realCwd = ppath.dirname(await xfs.realpathPromise(npath.toPortablePath(plan.workspace.manifestPath)));
-      const script = plan.script;
+    const scriptCwd = npath.toPortablePath(pkg.cwd);
+    const {script, scriptName} = plan;
 
-      const realExecutor = async () => {
-        started = true;
-        return await execute(script, args, {cwd: realCwd, env, stdin, stdout, stderr});
-      };
+    const realExecutor = async () => {
+      const result = await execUtils.pipevp(`sh`, [`-c`, shellScript(script, args), `afm-script`, ...args], {cwd: scriptCwd, env, stdin, stdout, stderr});
+      return result.code;
+    };
 
-      const executor = await configuration.reduceHook(hooks => {
-        return hooks.wrapScriptExecution;
-      }, realExecutor, project, locator, plan.scriptName, {
-        script, args, cwd: realCwd, env, stdin, stdout, stderr,
-      });
-
-      return await executor();
+    const executor = await configuration.reduceHook(hooks => {
+      return hooks.wrapScriptExecution;
+    }, realExecutor, project, pkg.locator, scriptName, {
+      script, args, cwd: scriptCwd, env, stdin, stdout, stderr,
     });
-  } catch (error) {
-    if (error instanceof FastPathStubAccess && !started)
-      throw new FastPathNotStarted(`hook-needs-${error.property}`);
-    throw error;
-  }
+
+    return await executor();
+  });
 }

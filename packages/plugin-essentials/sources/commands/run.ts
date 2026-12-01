@@ -1,8 +1,8 @@
-import {BaseCommand, pluginCommands}          from '@yarnpkg/cli';
-import {Configuration, Project, Workspace}    from '@yarnpkg/core';
-import {afmScripts, scriptUtils, structUtils} from '@yarnpkg/core';
-import {npath}                                from '@yarnpkg/fslib';
-import {Command, Option, Usage, UsageError}   from 'clipanion';
+import {BaseCommand, pluginCommands}                from '@yarnpkg/cli';
+import {Configuration, Locator, Project, Workspace} from '@yarnpkg/core';
+import {afmScripts, scriptUtils, structUtils}       from '@yarnpkg/core';
+import {npath}                                      from '@yarnpkg/fslib';
+import {Command, Option, Usage, UsageError}         from 'clipanion';
 
 // eslint-disable-next-line arca/no-default-export
 export default class RunCommand extends BaseCommand {
@@ -70,35 +70,31 @@ export default class RunCommand extends BaseCommand {
   async execute() {
     const configuration = await Configuration.find(this.context.cwd, this.context.plugins);
 
-    // AFM's fast path: find the workspace and its binaries without loading the project, then run the script as
-    // below (same environment, hooks and shell). Anything it cannot place takes the normal path.
+    // AFM: never load the project (see afmScripts)
     if (configuration.projectCwd !== null && configuration.get(`enableAfmScriptsFastPath`)) {
+      if (configuration.get(`nodeLinker`) !== `node-modules`)
+        throw new UsageError(`enableAfmScriptsFastPath needs nodeLinker: node-modules`);
+
       const projectCwd = npath.fromPortablePath(configuration.projectCwd);
+      const cwd = npath.fromPortablePath(this.context.cwd);
+      const plan = afmScripts.planRun({projectCwd, startingCwd: cwd, name: this.scriptName, topLevel: this.topLevel, binariesOnly: this.binariesOnly});
 
-      const plan: afmScripts.FastPlan = this.topLevel || this.binariesOnly || this.inspect || this.inspectBrk || this.require
-        ? {path: `normal`, reason: `flags`}
-        // the binaries come from node_modules/.bin, which only the node-modules linker writes
-        : configuration.get(`nodeLinker`) !== `node-modules`
-          ? {path: `normal`, reason: `linker`}
-          : afmScripts.decideRun({projectCwd, startingCwd: npath.fromPortablePath(this.context.cwd), name: this.scriptName});
-
-      if (plan.path === `fast`) {
-        try {
-          return await afmScripts.executeFastPlan(plan, {
-            configuration,
-            projectCwd,
-            cwd: npath.fromPortablePath(this.context.cwd),
-            args: this.args,
-            stdin: this.context.stdin,
-            stdout: this.context.stdout,
-            stderr: this.context.stderr,
-          });
-        } catch (error) {
-          if (!(error instanceof afmScripts.FastPathNotStarted)) {
-            throw error;
-          }
-        }
+      if (plan.kind === `missing`) {
+        // as Yarn: -T names the package the command ran from
+        const from = this.topLevel ? afmScripts.loadPackage(afmScripts.findPackageCwd(cwd, projectCwd), projectCwd) : null;
+        return this.throwNotFound(configuration, (from ?? plan.pkg).locator);
       }
+
+      return await afmScripts.executeFastPlan(plan, {
+        configuration,
+        projectCwd,
+        cwd,
+        args: this.args,
+        nodeArgs: this.nodeArgs(),
+        stdin: this.context.stdin,
+        stdout: this.context.stdout,
+        stderr: this.context.stderr,
+      });
     }
 
     const {project, workspace, locator} = await Project.find(configuration, this.context.cwd);
@@ -122,26 +118,7 @@ export default class RunCommand extends BaseCommand {
     const binary = binaries.get(this.scriptName);
 
     if (binary) {
-      const nodeArgs = [];
-
-      if (this.inspect) {
-        if (typeof this.inspect === `string`) {
-          nodeArgs.push(`--inspect=${this.inspect}`);
-        } else {
-          nodeArgs.push(`--inspect`);
-        }
-      }
-
-      if (this.inspectBrk) {
-        if (typeof this.inspectBrk === `string`) {
-          nodeArgs.push(`--inspect-brk=${this.inspectBrk}`);
-        } else {
-          nodeArgs.push(`--inspect-brk`);
-        }
-      }
-
-      if (this.require)
-        nodeArgs.push(`--require=${this.require}`);
+      const nodeArgs = this.nodeArgs();
 
       return await scriptUtils.executePackageAccessibleBinary(effectiveLocator, this.scriptName, this.args, {
         cwd: this.context.cwd,
@@ -176,6 +153,35 @@ export default class RunCommand extends BaseCommand {
       }
     }
 
+    this.throwNotFound(configuration, locator);
+  }
+
+  private nodeArgs() {
+    const nodeArgs = [];
+
+    if (this.inspect) {
+      if (typeof this.inspect === `string`) {
+        nodeArgs.push(`--inspect=${this.inspect}`);
+      } else {
+        nodeArgs.push(`--inspect`);
+      }
+    }
+
+    if (this.inspectBrk) {
+      if (typeof this.inspectBrk === `string`) {
+        nodeArgs.push(`--inspect-brk=${this.inspectBrk}`);
+      } else {
+        nodeArgs.push(`--inspect-brk`);
+      }
+    }
+
+    if (this.require)
+      nodeArgs.push(`--require=${this.require}`);
+
+    return nodeArgs;
+  }
+
+  private throwNotFound(configuration: Configuration, locator: Locator): never {
     if (this.topLevel) {
       if (this.scriptName === `node-gyp`) {
         throw new UsageError(`Couldn't find a script name "${this.scriptName}" in the top-level (used by ${structUtils.prettyLocator(configuration, locator)}). This typically happens because some package depends on "node-gyp" to build itself, but didn't list it in their dependencies. To fix that, please run "yarn add node-gyp" into your top-level workspace. You also can open an issue on the repository of the specified package to suggest them to use an optional peer dependency.`);
