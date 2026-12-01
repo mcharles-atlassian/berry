@@ -177,16 +177,24 @@ const loadManifest = (manifestPath: string): Manifest | null => {
   return manifest;
 };
 
-/** Where Node (and so the node-modules hoister's layout) finds `name` from `fromCwd`, up to the project root */
-function findDependencyFolder(name: string, fromCwd: NativePath, projectCwd: NativePath): NativePath | null {
+/**
+ * Where Node (and so the node-modules hoister's layout) finds `name` from `fromCwd`, up to the project root. A folder
+ * whose package.json names another package is skipped: leftovers of older installs (or other package managers) that
+ * Yarn's own install state does not know about.
+ */
+function findDependencyFolder(name: string, expectedName: string, fromCwd: NativePath, projectCwd: NativePath): {folder: NativePath, manifest: Manifest} | null {
   for (let dir = fromCwd; ; dir = path.dirname(dir)) {
     const candidate = path.join(dir, `node_modules`, name);
-    if (fs.existsSync(path.join(candidate, Filename.manifest)))
-      return candidate;
+    const manifest = fs.existsSync(path.join(candidate, Filename.manifest)) ? loadManifest(path.join(candidate, Filename.manifest)) : null;
+    if (manifest !== null && manifest.name !== null && structUtils.stringifyIdent(manifest.name) === expectedName)
+      return {folder: candidate, manifest};
     if (dir === projectCwd || path.dirname(dir) === dir)
       return null;
   }
 }
+
+/** The package a dependency installs: itself, or the target of an `npm:<name>@<range>` alias */
+const aliasTarget = (name: string, range: string) => range.match(/^npm:((?:@[^/@]+\/)?[^@/]+)@/)?.[1] ?? name;
 
 /**
  * getPackageAccessibleBinaries for a workspace, without the project: its own bins, then those of each dependency
@@ -213,13 +221,11 @@ export function resolveWorkspaceBinaries(workspace: FastWorkspace, projectCwd: N
     const dependencies = new Map([...own.dependencies, ...own.devDependencies]);
     for (const descriptor of dependencies.values()) {
       const name = structUtils.stringifyIdent(descriptor);
-      const folder = findDependencyFolder(name, workspace.cwd, projectCwd);
-      if (folder === null)
+      const found = findDependencyFolder(name, aliasTarget(name, descriptor.range), workspace.cwd, projectCwd);
+      if (found === null || found.manifest.bin.size === 0)
         continue;
 
-      const manifest = loadManifest(path.join(folder, Filename.manifest));
-      if (manifest === null || manifest.bin.size === 0)
-        continue;
+      const {folder, manifest} = found;
 
       // workspaces are linked into node_modules; Yarn locates them at their own folder
       let location = folder;
@@ -256,6 +262,10 @@ export function decideRun({projectCwd, startingCwd, name}: DecideOptions): FastP
   const locked = readLockedWorkspaces(projectCwd);
   if (locked === null)
     return {path: `normal`, reason: `no-lockfile`};
+
+  // Yarn needs the linker's state to find any binary, and stops with "running an install might help" without it
+  if (!fs.existsSync(path.join(projectCwd, `node_modules/.yarn-state.yml`)))
+    return {path: `normal`, reason: `not-installed`};
 
   const packageCwd = findPackageCwd(startingCwd, projectCwd);
   const lockedWorkspace = locked.byCwd.get(packageCwd);

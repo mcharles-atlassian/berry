@@ -22,19 +22,23 @@ const lockfileFor = (workspaces: Array<Workspace>) => [
   ]),
 ].join(`\n`);
 
-async function makeProject(workspaces: Array<Workspace>, {lock = workspaces}: {lock?: Array<Workspace>} = {}) {
+async function makeProject(workspaces: Array<Workspace>, {lock = workspaces, installed = true}: {lock?: Array<Workspace>, installed?: boolean} = {}) {
   const dir = npath.fromPortablePath(await xfs.mktempPromise());
   for (const {rel, manifest} of workspaces) {
     fs.mkdirSync(path.join(dir, rel), {recursive: true});
     fs.writeFileSync(path.join(dir, rel, `package.json`), JSON.stringify(manifest));
   }
   fs.writeFileSync(path.join(dir, `yarn.lock`), lockfileFor(lock));
+  if (installed) {
+    fs.mkdirSync(path.join(dir, `node_modules`), {recursive: true});
+    fs.writeFileSync(path.join(dir, `node_modules/.yarn-state.yml`), `__metadata:\n  version: 1\n`);
+  }
   return fs.realpathSync(dir);
 }
 
 /** Installs a package exposing `bin` at `<dir>/<at>/node_modules/<name>` (where the hoister would have put it) */
-function addPackage(dir: string, at: string, name: string, bin: {[key: string]: string} | string, files: Array<string>) {
-  const location = path.join(dir, at, `node_modules`, name);
+function addPackage(dir: string, at: string, name: string, bin: {[key: string]: string} | string, files: Array<string>, {folder = name}: {folder?: string} = {}) {
+  const location = path.join(dir, at, `node_modules`, folder);
   fs.mkdirSync(location, {recursive: true});
   fs.writeFileSync(path.join(location, `package.json`), JSON.stringify({name, version: `1.0.0`, bin}));
   for (const file of files) {
@@ -138,6 +142,29 @@ describe(`afmScripts`, () => {
       addPackage(dir, `.`, `tool`, {tool: `bin/tool.js`}, [`bin/tool.js`]);
 
       expect(afmScripts.decideRun({projectCwd: dir, startingCwd: path.join(dir, `packages/lib`), name: `tool`})).toMatchObject({path: `fast`, kind: `script`, script: `echo script`});
+    });
+
+    it(`skips a leftover folder that holds another package and keeps looking up`, async () => {
+      const dir = await makeProject([root, app, lib]);
+      const real = addPackage(dir, `.`, `tool`, {tool: `bin/tool.js`}, [`bin/tool.js`]);
+      addPackage(dir, `packages/lib`, `not-tool`, {tool: `bin/stale.js`}, [`bin/stale.js`], {folder: `tool`});
+
+      const plan = afmScripts.decideRun({projectCwd: dir, startingCwd: path.join(dir, `packages/lib`), name: `tool`});
+      expect(plan.path === `fast` && plan.kind === `bin` && plan.binaryPath).toBe(path.join(real, `bin/tool.js`));
+    });
+
+    it(`follows npm: aliases to the package they install`, async () => {
+      const aliased = {rel: `packages/aliased`, manifest: {name: `aliased`, dependencies: {[`tool-alias`]: `npm:real-tool@^1.0.0`}}};
+      const dir = await makeProject([root, aliased]);
+      const location = addPackage(dir, `.`, `real-tool`, {rt: `bin/rt.js`}, [`bin/rt.js`], {folder: `tool-alias`});
+
+      const plan = afmScripts.decideRun({projectCwd: dir, startingCwd: path.join(dir, `packages/aliased`), name: `rt`});
+      expect(plan.path === `fast` && plan.kind === `bin` && plan.binaryPath).toBe(path.join(location, `bin/rt.js`));
+    });
+
+    it(`leaves a project without the linker's state to the normal path (Yarn asks for an install)`, async () => {
+      const dir = await makeProject([root, app], {installed: false});
+      expect(afmScripts.decideRun({projectCwd: dir, startingCwd: path.join(dir, `packages/app`), name: `build`})).toEqual({path: `normal`, reason: `not-installed`});
     });
 
     it(`runs the workspace's own bin entries`, async () => {
