@@ -193,15 +193,6 @@ describe(`afmScripts`, () => {
     });
   });
 
-  describe(`shellScript`, () => {
-    it(`appends "$@" when there are arguments and the script doesn't use them`, () => {
-      expect(afmScripts.shellScript(`jest`, [])).toBe(`jest`);
-      expect(afmScripts.shellScript(`jest`, [`--ci`])).toBe(`jest "$@"`);
-      expect(afmScripts.shellScript(`jest "$@" --ci`, [`x`])).toBe(`jest "$@" --ci`);
-      expect(afmScripts.shellScript(`jest \${@}`, [`x`])).toBe(`jest \${@}`);
-    });
-  });
-
   describe(`findWorkspace`, () => {
     it(`finds the folder from yarn.lock, then by the current package.json names`, async () => {
       const renamed = {rel: `packages/lib`, manifest: {name: `lib2`}};

@@ -2,7 +2,7 @@
 //
 // The normal path loads the whole project and restores the install state before it runs anything (about 3.5 s in
 // AFM). With the `enableAfmScriptsFastPath` setting (plugin-essentials, off by default) these commands never load
-// it, and pick what Yarn picks:
+// it, and run what Yarn runs:
 //
 //   - lookup (Yarn's order): the nearest package.json's script (-T: the root's), else a binary of its dependencies,
 //     else a colon script that exactly one workspace of yarn.lock defines;
@@ -12,14 +12,16 @@
 //     the package's binaries on PATH), and plugins' `setupScriptEnvironment` and `wrapScriptExecution` hooks with a
 //     minimal project (a hook that reads more of it is an error);
 //   - node binaries run with Yarn's node (and --inspect / --require) in the cwd; errors are Yarn's;
-//   - `yarn workspace <name> <command>` runs any Yarn command in the folder yarn.lock gives.
+//   - `yarn workspace <name> <command>` runs any Yarn command in the folder yarn.lock gives;
+//   - scripts run with Yarn's shell (`@yarnpkg/shell`), in the package's real folder.
 //
-// Scripts run as `afm run` runs them: `sh -c '<script> "$@"' afm-script <args...>` in the package's folder (`"$@"`
-// is not added when the script already uses it), not with Yarn's shell.
+// A call Yarn refuses because the package.json isn't a workspace of yarn.lock, or the project isn't installed, runs
+// the script Yarn would have picked.
 //
 // As with any setting, `YARN_ENABLE_AFM_SCRIPTS_FAST_PATH=0` (or 1) overrides it for one call.
 
 import {Filename, NativePath, PortablePath, npath, ppath, xfs} from '@yarnpkg/fslib';
+import {execute}                                              from '@yarnpkg/shell';
 import {UsageError}                                           from 'clipanion';
 import fs                                                     from 'fs';
 import path                                                   from 'path';
@@ -451,13 +453,6 @@ export type ExecuteFastOptions = {
   stderr: Writable;
 };
 
-/** `sh -c` script: the arguments are appended as `"$@"` unless the script already uses `$@` */
-export function shellScript(script: string, args: Array<string>) {
-  return args.length === 0 || script.includes(`$@`) || script.includes(`\${@}`)
-    ? script
-    : `${script} "$@"`;
-}
-
 export async function executeFastPlan(plan: Exclude<FastPlan, {kind: `missing`}>, {configuration, projectCwd, cwd, args, nodeArgs = [], stdin, stdout, stderr}: ExecuteFastOptions): Promise<number> {
   return await xfs.mktempPromise(async binFolder => {
     const {pkg} = plan;
@@ -482,8 +477,7 @@ export async function executeFastPlan(plan: Exclude<FastPlan, {kind: `missing`}>
     const {script, scriptName} = plan;
 
     const realExecutor = async () => {
-      const result = await execUtils.pipevp(`sh`, [`-c`, shellScript(script, args), `afm-script`, ...args], {cwd: scriptCwd, env, stdin, stdout, stderr});
-      return result.code;
+      return await execute(script, args, {cwd: scriptCwd, env, stdin, stdout, stderr});
     };
 
     const executor = await configuration.reduceHook(hooks => {
