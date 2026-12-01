@@ -163,7 +163,7 @@ export default class AfmScriptsExplainCommand extends BaseCommand {
           const onlyFast = [...fastBinaries.keys()].filter(k => !normalBinaries.has(k));
           const onlyNormal = [...normalBinaries.keys()].filter(k => !fastBinaries.has(k));
           const differ = [...fastBinaries.keys()].filter(k => normalBinaries.has(k) && real(fastBinaries.get(k)!) !== real(normalBinaries.get(k)!));
-          bins = {fastCount: fastBinaries.size, normalCount: normalBinaries.size, onlyFast: onlyFast.slice(0, 20), onlyFastCount: onlyFast.length, onlyNormal: onlyNormal.slice(0, 20), onlyNormalCount: onlyNormal.length, differ: differ.slice(0, 20), differCount: differ.length};
+          bins = {fastCount: fastBinaries.size, normalCount: normalBinaries.size, onlyFast: onlyFast.slice(0, 20), onlyFastCount: onlyFast.length, onlyNormal: onlyNormal.slice(0, 20), onlyNormalCount: onlyNormal.length, differ: differ.slice(0, 50).map(k => ({name: k, fast: real(fastBinaries.get(k)!), normal: real(normalBinaries.get(k)!)})), differCount: differ.length};
           binsDiffCache.set(key, bins);
         }
       }
